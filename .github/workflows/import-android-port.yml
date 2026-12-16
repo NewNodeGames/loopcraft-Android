@@ -1,0 +1,39 @@
+name: Import Android Port
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download ZIP from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download android-import \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "loopcraft-android-github-upload.zip" \
+            --dir /tmp
+
+      - name: Verify checksum
+        run: |
+          echo "31c46ba7f491e8ac79943ef7a3f177af1ee07547cf55dbdf918ca8c4771bbd86  /tmp/loopcraft-android-github-upload.zip" | sha256sum -c -
+
+      - name: Extract and commit on android-port
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b android-port
+          unzip -o /tmp/loopcraft-android-github-upload.zip -d .
+          chmod +x android/gradlew packaging/android/build.sh
+          git rm -f .github/workflows/import-android-port.yml
+          git add -A
+          git commit -m "feat(android): add native Rust/eframe/AAudio Android port"
+          git push -u origin android-port

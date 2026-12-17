@@ -49,7 +49,7 @@ pub const COMMANDS: &[Command] = &[
         "Dump score log to selected pattern",
         "Tools/Dump score log to selected pattern",
         "",
-        "pattern?, grid? (ticks to quantise to; as played when omitted or 1)",
+        "pattern?, grid? (ticks to quantise to; as played when omitted or 1), minutes? (2, 5, 10, 20 or 30: only what was played that long before now; all the log holds when omitted), seconds? (the clock now; the last note logged when omitted)",
         dump,
     ),
     no_history(cmd("tools.clearScoreLog", "Clear log", "Tools/Clear log", "", "", |s, _| {
@@ -159,10 +159,12 @@ struct Played {
     secs: Option<f64>,
 }
 
-/// The score log remembers this many seconds…
-const LOG_SECS: f64 = 300.0;
+/// The windows, in minutes, the score log can be dumped from.
+const WINDOWS: [f64; 5] = [2.0, 5.0, 10.0, 20.0, 30.0];
+/// The score log remembers this many seconds (the widest window)…
+const LOG_SECS: f64 = 30.0 * 60.0;
 /// …and at most this many notes.
-const LOG_NOTES: usize = 4096;
+const LOG_NOTES: usize = 16384;
 
 impl Live {
     fn advance(&mut self, grid: Tick) {
@@ -317,19 +319,25 @@ fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
     core(s, "transport.play", p)
 }
 
-/// Writes the score log into a pattern: the first note at its start, the rest as far behind it as
-/// they were played, in ticks at the project tempo.
+/// Writes the score log, or the part of it played in the last `minutes`, into a pattern: the first
+/// note at its start, the rest as far behind it as they were played, in ticks at the project tempo.
 fn dump(s: &mut Session, p: &Value) -> Result<Value> {
-    let (first, grid) = (s.live.log.front().map_or(0.0, |n| n.at), tick(p, "grid").filter(|grid| *grid > 1));
+    let since = match num(p, "minutes") {
+        Some(minutes) if WINDOWS.contains(&minutes) => {
+            let now = num(p, "seconds").filter(|now| now.is_finite()).or(s.live.log.back().map(|n| n.at)).unwrap_or(0.0);
+            now - minutes * 60.0
+        }
+        Some(minutes) => return Err(Error::BadParam(format!("minutes must be 2, 5, 10, 20 or 30, not {minutes}"))),
+        None => f64::NEG_INFINITY,
+    };
+    let log: Vec<&Played> = s.live.log.iter().filter(|n| n.at >= since && s.project.channels.iter().any(|c| c.id == n.channel)).collect();
+    let (first, grid) = (log.first().map_or(0.0, |n| n.at), tick(p, "grid").filter(|grid| *grid > 1));
     let ticks = |secs: f64| {
         let ticks = (secs / ticks_to_secs(&s.project, 1)).clamp(0.0, f64::from(MAX_TICK));
         grid.map_or(ticks.round(), |grid| (ticks / f64::from(grid)).round() * f64::from(grid)) as Tick
     };
-    let played: Vec<(u32, Note)> = s
-        .live
-        .log
+    let played: Vec<(u32, Note)> = log
         .iter()
-        .filter(|n| s.project.channels.iter().any(|c| c.id == n.channel))
         .map(|n| {
             // A key that is still down is a step long.
             let len = n.secs.map_or(STEP, |secs| ticks(secs).max(grid.unwrap_or(1)));
@@ -337,7 +345,9 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     if played.is_empty() {
-        return Err(Error::BadParam("the score log is empty: play some notes first".into()));
+        return Err(Error::BadParam(
+            if since.is_finite() { "nothing was played in that time" } else { "the score log is empty: play some notes first" }.into(),
+        ));
     }
     let pattern = pattern_mut(s, p)?;
     for (channel, note) in &played {
@@ -635,12 +645,70 @@ mod tests {
         assert_eq!(s.inspect()["options"]["score_log"], 0);
 
         // The log is bounded in notes and in time.
+        let id = s.project.channels[0].id;
         for i in 0..LOG_NOTES + 10 {
-            run(&mut s, "record.key", json!({"key": 60, "seconds": i as f64 * 0.001}));
+            s.live.log(Played { channel: id, key: 60, vel: None, at: i as f64 * 0.001, secs: None }, true);
         }
         assert_eq!(s.live.log.len(), LOG_NOTES);
         run(&mut s, "record.key", json!({"key": 60, "seconds": LOG_SECS + 1.0005}));
         assert_eq!(s.live.log.len(), LOG_NOTES - 990, "the notes of the first second went: they are older than the window");
+    }
+
+    #[test]
+    fn a_recovery_window_dumps_only_what_was_played_in_it_on_the_channels_it_was_played_on() {
+        let mut s = Session::default();
+        run(&mut s, "transport.tempo", json!({"bpm": 120}));
+        let bass = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Bass"}))["channel"].as_u64().unwrap() as usize;
+        let piano = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Piano"}))["channel"].as_u64().unwrap() as usize;
+        let ids = (s.project.channels[bass].id, s.project.channels[piano].id);
+        run(&mut s, "pattern.add", json!({}));
+        // Now is 1000 s on the clock: bass nine minutes ago, piano one minute ago, each held a second.
+        let now = 1000.0;
+        for (channel, key, at) in [(bass, 40, now - 540.0), (piano, 72, now - 60.0)] {
+            run(&mut s, "record.key", json!({"channel": channel, "key": key, "seconds": at}));
+            run(&mut s, "record.key", json!({"channel": channel, "key": key, "on": false, "seconds": at + 1.0}));
+        }
+        let dumped = |s: &Session| {
+            let mut notes: Vec<_> =
+                s.project.patterns[s.pattern].notes.iter().flat_map(|(ch, notes)| notes.iter().map(|n| (*ch, n.start, n.key, n.len))).collect();
+            notes.sort_unstable();
+            notes
+        };
+
+        assert_eq!(run(&mut s, "tools.dumpScoreLog", json!({"minutes": 2, "seconds": now}))["notes"], 1);
+        assert_eq!(dumped(&s), [(ids.1, 0, 72, 192)], "only the piano, at the pattern's start");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(dumped(&s).is_empty());
+        assert_eq!(run(&mut s, "tools.dumpScoreLog", json!({"minutes": 10, "seconds": now}))["notes"], 2);
+        let both = [(ids.0, 0, 40, 192), (ids.1, 480 * 192, 72, 192)];
+        assert_eq!(dumped(&s), both, "both, eight minutes apart");
+
+        // Saved and opened again, both parts keep their timing and their channels.
+        let dir = std::env::temp_dir().join(format!("loopcraft-scorelog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.loopproj");
+        run(&mut s, "file.saveAs", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": path}));
+        let _ = std::fs::remove_dir_all(&dir);
+        opened.pattern = s.pattern;
+        assert_eq!(dumped(&opened), both);
+        assert_eq!((opened.project.channels[bass].name.as_str(), opened.project.channels[piano].name.as_str()), ("Bass", "Piano"));
+        assert_eq!((opened.project.channels[bass].id, opened.project.channels[piano].id), ids);
+
+        // Without a clock reading, now is the last note logged; a window with nothing in it, or that is not offered, is an error.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "tools.dumpScoreLog", json!({"minutes": 5}))["notes"], 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.execute("tools.dumpScoreLog", &json!({"minutes": 2, "seconds": now + 600.0})).is_err());
+        assert!(s.execute("tools.dumpScoreLog", &json!({"minutes": 3, "seconds": now})).is_err());
+        assert!(dumped(&s).is_empty() && s.history().0.last() != Some(&"Dump score log to selected pattern"));
+
+        // Half an hour is remembered: the bass is still there 29 minutes on, and gone after 31.
+        run(&mut s, "record.key", json!({"channel": piano, "key": 74, "seconds": now - 540.0 + 29.0 * 60.0}));
+        assert_eq!(s.live.log.len(), 3);
+        run(&mut s, "record.key", json!({"channel": piano, "key": 76, "seconds": now - 540.0 + 31.0 * 60.0}));
+        assert_eq!(s.live.log.len(), 3, "the bass is older than the widest window");
     }
 
     #[test]

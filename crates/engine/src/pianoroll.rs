@@ -1135,7 +1135,7 @@ impl Default for State {
             snap_to_scale: false,
             ghost_lock: true,
             velocity_shade: true,
-            key_height: 13.0,
+            key_height: if cfg!(target_os = "android") { 20.0 } else { 13.0 },
             range: None,
             dialog: None,
             tool: crate::views::Tool::default(),

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Match LoopCraft's default Charcoal desk background so startup has no white flash. -->
+    <color name="loopcraft_desk">#1E222A</color>
+    <color name="loopcraft_icon_bg">#8A4DEA</color>
+
+    <style name="Theme.LoopCraft" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/loopcraft_desk</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+</resources>

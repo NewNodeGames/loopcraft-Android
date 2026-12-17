@@ -177,6 +177,10 @@ impl FileDialog {
 /// Supplied by the host (native dialogs on desktop); returns the chosen path.
 pub type FilePicker = Box<dyn FnMut(FileDialog) -> Option<String>>;
 
+/// Optional host callback invoked after a project, preset state or export finishes writing to a
+/// local path (for example, to flush a staging file back out to an Android SAF `content://` URI).
+pub type FileSavedHook = Box<dyn FnMut(&str)>;
+
 pub use loopcraft_engine::recording::TakeFile;
 pub use recording::{InputInfo, Latency, Monitored};
 
@@ -602,7 +606,7 @@ enum Bound {
 }
 
 pub struct LoopcraftApp {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     updates: updates::Updates,
     pub session: Session,
     pub(crate) drag: Option<Drag>,
@@ -636,6 +640,7 @@ pub struct LoopcraftApp {
     /// The `ui.click` that waits for its control to be scrolled into sight.
     reveal: Option<control::Reveal>,
     picker: Option<FilePicker>,
+    file_saved: Option<FileSavedHook>,
     /// The host window has no system frame: draw the window buttons and handle drag and resize.
     chrome: bool,
     styled: bool,
@@ -722,11 +727,14 @@ pub struct LoopcraftApp {
     pub(crate) jobs: jobs::State,
     /// Where the keyboard is among the painted controls (see [`focus`]).
     pub(crate) focus: focus::Focus,
+    /// True while the host's active pointer is finger touch (false on desktop and mouse).
+    /// Enables finger-friendly grid pan, pinch-zoom, deferred tap-to-insert, and resize flags.
+    pub touch_mode: bool,
 }
 
 impl LoopcraftApp {
     /// Show the last update's result once the native window begins drawing.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn show_update_outcome_on_start(&mut self) {
         self.updates.startup();
     }
@@ -735,7 +743,7 @@ impl LoopcraftApp {
         #[cfg(test)]
         rig::scratch_data();
         LoopcraftApp {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             updates: Default::default(),
             session,
             drag: None,
@@ -758,6 +766,7 @@ impl LoopcraftApp {
             last_unhinted: Vec::new(),
             reveal: None,
             picker: None,
+            file_saved: None,
             chrome: false,
             styled: false,
             fonts_ready: false,
@@ -817,7 +826,13 @@ impl LoopcraftApp {
             controllers: controllers::State::default(),
             jobs: jobs::State::default(),
             focus: focus::Focus::default(),
+            touch_mode: false,
         }
+    }
+
+    /// Tells grid editors whether the active input is finger touch (vs desktop/physical mouse).
+    pub fn set_touch_mode(&mut self, touch: bool) {
+        self.touch_mode = touch;
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -844,6 +859,95 @@ impl LoopcraftApp {
     pub fn with_file_picker(mut self, picker: FilePicker) -> Self {
         self.picker = Some(picker);
         self
+    }
+
+    /// Invoked whenever a save or export finishes writing to a path (synchronously or via a
+    /// background render job), letting mobile hosts copy staged files to external storage URIs.
+    pub fn with_file_saved_hook(mut self, hook: FileSavedHook) -> Self {
+        self.file_saved = Some(hook);
+        self
+    }
+
+    /// Whether a modal, dialog, picker, prompt, menu popup or floating tool window can be
+    /// dismissed with Escape / Back instead of leaving the app.
+    pub fn has_dismissible_overlay(&self, ctx: &egui::Context) -> bool {
+        let v = &self.session.view;
+        self.prompt.is_some()
+            || self.confirm.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || v.tools.picker.is_some()
+            || v.settings.is_some()
+            || v.export.is_some()
+            || v.midi_import.is_some()
+            || v.workspace.is_some()
+            || v.about
+            || v.welcome
+            || v.remote_control
+            || v.control_creator
+            || !self.plugin_windows.is_empty()
+    }
+
+    /// Persists unsaved changes immediately when recovery is active (for example on Android pause).
+    pub fn request_autosave(&mut self) -> Result<bool, String> {
+        if !self.recovery {
+            return Ok(false);
+        }
+        self.session.autosave().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn notify_file_saved(&mut self, path: &str) {
+        if let Some(hook) = self.file_saved.as_mut() {
+            hook(path);
+        }
+    }
+
+    fn notify_saved_result(&mut self, id: &str, params: &Value, result: &Value) {
+        if self.file_saved.is_none() {
+            return;
+        }
+        let writes = matches!(
+            id,
+            "file.save"
+                | "file.saveAs"
+                | "file.saveNewVersion"
+                | "file.export"
+                | "file.exportFlac"
+                | "file.exportMp3"
+                | "file.exportOgg"
+                | "file.exportMidi"
+                | "file.exportZip"
+                | "file.exportStems"
+                | "file.exportData"
+                | "mixer.saveState"
+                | "channel.saveState"
+        );
+        if !writes {
+            return;
+        }
+        // Background render jobs report their finished paths from `jobs::show` once complete.
+        if params["background"].as_bool() == Some(true) || result.get("job").is_some() {
+            return;
+        }
+        let mut notified = false;
+        if let Some(path) = result["path"].as_str() {
+            self.notify_file_saved(path);
+            notified = true;
+        }
+        if let Some(files) = result["files"].as_array() {
+            for file in files.iter().filter_map(Value::as_str) {
+                self.notify_file_saved(file);
+                notified = true;
+            }
+        }
+        if let Some(copied) = result["copied"].as_array() {
+            for file in copied.iter().filter_map(Value::as_str) {
+                self.notify_file_saved(file);
+                notified = true;
+            }
+        }
+        if !notified && let Some(path) = params["path"].as_str() {
+            self.notify_file_saved(path);
+        }
     }
 
     /// For hosts that load installed plugins: their editors show from the plugins' windows.
@@ -1185,6 +1289,7 @@ impl LoopcraftApp {
                 {
                     self.notice = report;
                 }
+                self.notify_saved_result(id, &params, &v);
                 Some(v)
             }
             Err(e) => {
@@ -2177,7 +2282,7 @@ impl LoopcraftApp {
                         });
                     }
                     if top == "Help" {
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                         if widgets::menu_item(self, ui, "menu", "help.checkForUpdates", "Check for Updates…", true) {
                             self.updates.check(ui.ctx());
                             ui.close();
@@ -3206,7 +3311,7 @@ impl LoopcraftApp {
 
 impl eframe::App for LoopcraftApp {
     fn on_exit(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         self.updates.finish();
         // The window closed mid-take: the recording is still written to disk.
         self.end_take();
@@ -3232,7 +3337,7 @@ impl eframe::App for LoopcraftApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if self.updates.installing() {
             // Keep control commands from changing the saved document while files are replaced.
             // Once ready, retain macOS's application-quit path for the deferred restart.
@@ -3272,7 +3377,7 @@ impl eframe::App for LoopcraftApp {
             ui.ctx().request_repaint();
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if self.updates.show(ui.ctx(), !self.session.dirty && !self.session.jobs.busy() && !self.transport.playing) {
             return;
         }
@@ -4569,7 +4674,7 @@ mod tests {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod updates;
 
 /// A frame capture for a `ui.screenshot`, as the window hands it to its [`egui::ScreenshotCallback`].

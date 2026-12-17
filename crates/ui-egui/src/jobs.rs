@@ -43,7 +43,20 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
     let jobs = &app.session.jobs;
     let fresh = (jobs.ended - app.jobs.told).min(jobs.finished.len() as u64) as usize;
     app.jobs.told = jobs.ended;
-    app.jobs.notices.extend(jobs.finished.iter().skip(jobs.finished.len() - fresh).map(|ended| (ended.clone(), now)));
+    let newly_done: Vec<Finished> = jobs.finished.iter().skip(jobs.finished.len() - fresh).cloned().collect();
+    for ended in &newly_done {
+        if let Ok(result) = &ended.result {
+            if let Some(path) = result["path"].as_str() {
+                app.notify_file_saved(path);
+            }
+            if let Some(files) = result["files"].as_array() {
+                for file in files.iter().filter_map(Value::as_str) {
+                    app.notify_file_saved(file);
+                }
+            }
+        }
+    }
+    app.jobs.notices.extend(newly_done.into_iter().map(|ended| (ended, now)));
     app.jobs.notices.retain(|(ended, at)| ended.result.is_err() || now - at < SHOWN_SECS);
     app.jobs.started.retain(|(id, _)| running.iter().any(|job| job.id == *id));
     if running.is_empty()
@@ -128,8 +141,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
                 }
                 Err(why) => (format!("{} failed", ended.label), t::RECORD(), why.clone(), None),
             };
-            // The web build has no file manager to show anything in.
-            let file = file.filter(|_| !cfg!(target_arch = "wasm32"));
+            // The web and Android builds have no desktop file manager to show anything in.
+            let file = file.filter(|_| !cfg!(any(target_arch = "wasm32", target_os = "android")));
             let (top, text, bottom) = lines(row, if file.is_some() { 204.0 } else { 64.0 });
             widgets::hit(app, ui, &id, top, Sense::hover(), &detail);
             widgets::label(&p, top, &title, 12.0, color);

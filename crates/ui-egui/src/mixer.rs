@@ -772,7 +772,9 @@ fn empty_slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, insert: usize,
         let edit = ui.add(egui::TextEdit::singleline(&mut app.mixer.search).hint_text("Search effects…").desired_width(150.0).char_limit(40));
         app.register(&format!("{menu}.search"), edit.rect);
         // The caret stays in the search box: the list is typed into, then clicked.
-        if !edit.has_focus() {
+        // Skip auto-focus in touch mode so tapping an empty mixer slot does not pop up the soft
+        // keyboard over the effects list; tapping the search box itself still focuses it.
+        if !app.touch_mode && !edit.has_focus() {
             edit.request_focus();
         }
         let query = app.mixer.search.trim().to_lowercase();

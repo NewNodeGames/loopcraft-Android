@@ -19,9 +19,10 @@ pub const MIXER_STATE_EXTENSION: &str = "loopmix";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MixerLayout {
-    #[default]
+    #[cfg_attr(not(target_os = "android"), default)]
     Compact,
     Wide,
+    #[cfg_attr(target_os = "android", default)]
     Large,
 }
 

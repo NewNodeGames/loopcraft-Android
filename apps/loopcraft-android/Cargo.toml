@@ -1,0 +1,48 @@
+[package]
+name = "loopcraft-android"
+description = "LoopCraft on Android (GameActivity + wgpu/GLES + cpal AAudio + Storage Access Framework)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# `android_main` and the exported JNI callbacks cross the platform C ABI boundary, so this crate
+# denies `unsafe_code` at the crate root and allows it only on those narrow items (with `// SAFETY:`
+# comments). Every other workspace lint stays enforced.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+should_implement_trait = "allow"
+
+[lib]
+name = "loopcraft_android"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+egui = { workspace = true }
+loopcraft-ui-egui = { workspace = true }
+log = { workspace = true }
+
+# Android-only runtime crates; on desktop hosts the library still builds so pure-Rust Android shell
+# logic (`ime`, `touch`, `insets`, `saf`) can be unit-tested directly with `cargo test`.
+[target.'cfg(target_os = "android")'.dependencies]
+loopcraft-audio = { workspace = true }
+loopcraft-engine = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "links", "clipboard", "android-game-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-game-activity", "rwh_06"] }
+android-activity = { version = "0.6.1", features = ["game-activity"] }
+android_logger = "0.15"
+cpal = { workspace = true, features = ["realtime"] }
+jni = "0.22"
+serde_json = { workspace = true }

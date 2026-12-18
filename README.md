@@ -15,7 +15,9 @@
 <h1 align="center">LoopCraft</h1>
 
 <p align="center">
-  *Unofficial Android port. I added touch controls but a mouse will be more suitable if you are on a phone screen with the default scaling.
+<b>*Unofficial Android port. I added touch controls but a mouse will be more suitable if you are on a phone screen with the default scaling.
+
+  Grab the apk and sideload on your Android https://github.com/NewNodeGames/loopcraft-Android/releases/tag/Android
   
   <b>Beats, patterns and songs; an open-source, pattern-based music workstation, built in pure Rust.</b>
 </p>

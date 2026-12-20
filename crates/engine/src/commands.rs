@@ -362,6 +362,13 @@ pub(crate) fn index(p: &Value, key: &str, default: usize) -> Result<usize> {
     }
 }
 
+/// A required index parameter: a whole number of zero or more (`1.0` too). A negative or
+/// fractional one names nothing, rather than the first or a nearby item.
+pub(crate) fn need_index(p: &Value, key: &str) -> Result<usize> {
+    let v = p.get(key).filter(|v| !v.is_null()).ok_or_else(|| Error::BadParam(format!("'{key}' (number) is required")))?;
+    whole_valued(v).ok_or_else(|| Error::BadParam(format!("'{key}' must be a non-negative integer")))
+}
+
 /// A signed change (in ticks, keys, tracks or steps); nothing when omitted. Held to what a tick
 /// can be either way, so that adding it to any position, length or index cannot overflow.
 pub(crate) fn delta(p: &Value, key: &str) -> i64 {
@@ -1101,7 +1108,7 @@ fn mixer_add_effect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn slot_index(p: &Value, len: usize) -> Result<usize> {
-    let i = need(p, "slot")? as usize;
+    let i = need_index(p, "slot")?;
     if i < len { Ok(i) } else { Err(missing("effect slot", i)) }
 }
 

@@ -16,7 +16,9 @@
 
 <p align="center">
 <b>*Unofficial Android port. I added touch controls but a mouse will be more suitable if you are on a phone screen with the default scaling. More oriented for use with a tablet, external screen, sbc's etc.
-THIS PORT IS EXPERIMENTAL, DO NOT USE FOR ANY REAL OR SERIOUS WORK. MAYBE YOU WILL NEED TO UNINSTALL AND REINSTALL NEW UPDATES LOSING YOUR PROJECTS.
+
+<b>THIS PORT IS EXPERIMENTAL, DO NOT USE FOR ANY REAL OR SERIOUS WORK. YOU MAY NEED TO UNINSTALL FIRST AND REINSTALL NEW UPDATES LOSING YOUR PROJECTS.
+
 All demo songs play without any problems on a modern low-end device.
 Give it a test and open any issues you find.
 

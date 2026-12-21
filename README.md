@@ -15,8 +15,10 @@
 <h1 align="center">LoopCraft</h1>
 
 <p align="center">
-<b>*Unofficial Android port. I added touch controls but a mouse will be more suitable if you are on a phone screen with the default scaling.
-All demo songs work on a modern low-end device.
+<b>*Unofficial Android port. I added touch controls but a mouse will be more suitable if you are on a phone screen with the default scaling. More oriented for use with a tablet, external screen, sbc's etc.
+THIS PORT IS EXPERIMENTAL, DO NOT USE FOR ANY REAL OR SERIOUS WORK. MAYBE YOU WILL NEED TO UNINSTALL AND REINSTALL NEW UPDATES LOSING YOUR PROJECTS.
+All demo songs play without any problems on a modern low-end device.
+Give it a test and open any issues you find.
 
   Grab the apk and sideload on your Android https://github.com/NewNodeGames/loopcraft-Android/releases/tag/Android
   

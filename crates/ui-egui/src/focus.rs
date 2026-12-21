@@ -167,6 +167,8 @@ struct Entry {
     kind: Menu,
     letter: Option<char>,
     enabled: bool,
+    /// Whether the submenu it opens is open ([`Focus::opens`]).
+    open: bool,
 }
 
 /// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
@@ -404,6 +406,20 @@ impl Focus {
         self.tabbed = std::mem::replace(&mut self.tab, tab.is_some());
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
+        // Assistive technology opens a submenu by expanding its entry; egui opens it on a click, so
+        // that is what such a request becomes. Collapsing closes it in `widgets::sub_menu`: a click
+        // on a focused entry would enter the submenu rather than close it.
+        let subs = &self.entries_last;
+        ctx.input_mut(|i| {
+            for event in &mut i.events {
+                let Event::AccessKitActionRequest(request) = event else { continue };
+                if request.action == Action::Expand
+                    && subs.iter().any(|entry| entry.kind == Menu::Sub && entry.enabled && !entry.open && entry.id.accesskit_id() == request.target_node)
+                {
+                    request.action = Action::Click;
+                }
+            }
+        });
         let canvas = self.canvas_next.take().filter(|(id, _)| Some(*id) == at);
         self.canvas = canvas.map(|(id, _)| id);
         self.canvas_takes = self.canvas_takes_next.take();
@@ -643,7 +659,15 @@ impl Focus {
     /// [`Self::entry`] for an entry read at `at` rather than where it is drawn (see [`Entry::at`]).
     pub fn entry_at(&mut self, resp: &Response, label: &str, kind: Menu, at: egui::Pos2) {
         let letter = label.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_ascii_uppercase());
-        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at, kind, letter, enabled: resp.enabled() });
+        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at, kind, letter, enabled: resp.enabled(), open: false });
+    }
+
+    /// The submenu the entry `id` opens is `open`: assistive technology that expands the entry
+    /// next frame opens it.
+    pub fn opens(&mut self, id: Id, open: bool) {
+        if let Some(entry) = self.entries.iter_mut().rev().find(|entry| entry.id == id) {
+            entry.open = open;
+        }
     }
 
     /// Opens the menu of the bar's title `title` with the keyboard on its first entry, closing
@@ -1405,6 +1429,48 @@ mod tests {
         assert!(at(&rig) == first && shown(&rig, &first), "{}", at(&rig));
     }
 
+    /// A 1024 × 600 window at 200 %: the main menus taller than the window scroll, so that their
+    /// last entry is reached by keys and by the wheel.
+    #[test]
+    fn a_window_too_short_for_a_main_menu_still_reaches_its_last_entry() {
+        use serde_json::json;
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, |app| app);
+        let none = Modifiers::NONE;
+        let shown = |rig: &Rig, id: &str| {
+            let app = rig.app();
+            app.last_widgets.iter().rposition(|(w, _)| w == id).is_some_and(|n| !app.last_clipped.contains(&n)) && rig.rect(id).bottom() <= 300.0
+        };
+        for menu in ["menu.file", "menu.view", "menu.tools", "menu.help"] {
+            press(&mut rig, none, Key::F10);
+            while at(&rig) != menu {
+                press(&mut rig, none, Key::ArrowRight);
+            }
+            press(&mut rig, none, Key::ArrowDown);
+            let first = at(&rig);
+            // By keys: End goes to the last entry, which the window is too short to show unscrolled.
+            press(&mut rig, none, Key::End);
+            let last = at(&rig);
+            assert!(last != first && shown(&rig, &last), "{menu}: the keys bring {last} into sight");
+            press(&mut rig, none, Key::Home);
+            assert!(at(&rig) == first && shown(&rig, &first) && !shown(&rig, &last), "{menu} is taller than the window");
+            // By the wheel over the menu.
+            let over = rig.rect(&first).center();
+            for _ in 0..30 {
+                if shown(&rig, &last) {
+                    break;
+                }
+                rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": -60.0}));
+                rig.frames(4);
+            }
+            assert!(shown(&rig, &last), "{menu}: the wheel brings {last} into sight");
+            press(&mut rig, none, Key::Escape);
+            press(&mut rig, none, Key::Escape);
+        }
+    }
+
     #[test]
     fn the_menu_bar_is_opened_walked_and_left_by_keys() {
         let mut rig = rig();
@@ -1510,6 +1576,18 @@ mod tests {
         assert!(at(&rig) == "menu.file" && rig.app().focus.ringed == rig.h.ctx.memory(|m| m.focused()));
         focus(&mut rig, Role::Button, "Stop");
         assert_eq!(rig.app().focus.ringed, Some(Id::unique("transport.stop")));
+    }
+
+    #[test]
+    fn no_command_takes_f10_or_tab_from_the_keyboard() {
+        let mut rig = rig();
+        for keys in ["F10", "Tab"] {
+            let bound = rig.h.state_mut().session.execute("options.shortcut", &json!({"command": "options.metronome", "shortcut": keys}));
+            assert!(bound.is_err(), "{keys}");
+        }
+        let metronome = rig.app().session.metronome;
+        press(&mut rig, Modifiers::NONE, Key::F10);
+        assert_eq!((at(&rig), rig.app().session.metronome), ("menu.file".to_string(), metronome));
     }
 
     #[test]

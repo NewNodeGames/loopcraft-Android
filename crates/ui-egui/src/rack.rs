@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use egui::{Align2, PointerButton, Pos2, Rect, Response, Sense, Ui, pos2, vec2};
 use loopcraft_audio::channel::{MAX_EVENTS, Played, Tone, expand};
-use loopcraft_engine::{Session, steps};
+use loopcraft_engine::{Session, prefs, steps};
 use loopcraft_project::{ClipSource, Note, PluginKind, Project, ROOT_KEY, STEP, drum_pads};
 use serde_json::json;
 
-use crate::focus::Cell;
+use crate::focus::{self, Cell};
+use crate::midi::MidiNote;
 use crate::theme as t;
 use crate::widgets::{self, Icon};
 use crate::{FileDialog, LoopcraftApp, PluginTarget, mixer};
@@ -127,6 +128,37 @@ impl Graph {
             Graph::Pitch => (frac * 48.0 - 24.0).round(),
         }
     }
+
+    /// The values the bar holds, where an arrow goes to the next one: a semitone, a tick.
+    fn choices(self) -> Option<usize> {
+        match self {
+            Graph::Pitch => Some(48),
+            Graph::Shift => Some(STEP as usize),
+            Graph::Velocity | Graph::Pan => None,
+        }
+    }
+
+    /// Where the bar rests, as a fraction of its height: a new step's value.
+    fn rest(self) -> f32 {
+        match self {
+            Graph::Velocity => Note::default().vel,
+            Graph::Pan | Graph::Pitch => 0.5,
+            Graph::Shift => 0.0,
+        }
+    }
+
+    /// A height on the bar as a screen reader tells it.
+    fn reading(self, frac: f32) -> String {
+        let value = self.value(frac);
+        match self {
+            Graph::Velocity => format!("{:.0}%", value * 100.0),
+            Graph::Pan if (value * 100.0).round() == 0.0 => "Centre".into(),
+            Graph::Pan => format!("{:.0}% {}", value.abs() * 100.0, if value < 0.0 { "left" } else { "right" }),
+            Graph::Pitch if value.abs() == 1.0 => format!("{value:+} semitone"),
+            Graph::Pitch => format!("{value:+} semitones"),
+            Graph::Shift => format!("{:.0}% of a step late", value * 100.0),
+        }
+    }
 }
 
 /// A held pointer button, for gestures that paint across a group of controls (the step buttons,
@@ -185,6 +217,82 @@ pub(crate) fn shown(session: &Session) -> Vec<usize> {
     let channels = &session.project.channels;
     let filter = session.view.rack.filter.as_deref().filter(|group| group.is_empty() || channels.iter().any(|c| c.group == *group));
     channels.iter().enumerate().filter(|(_, c)| filter.is_none_or(|group| c.group == group)).map(|(i, _)| i).collect()
+}
+
+/// The channel the rack preview's key `key` plays: one a key from C4 up, in the order the rack
+/// shows them.
+fn preview_channel(session: &Session, key: u8) -> Option<usize> {
+    shown(session).get(usize::from(key.checked_sub(prefs::RACK_PREVIEW_KEY)?)).copied()
+}
+
+/// A key held on the rack preview's MIDI channel: the port and MIDI channel it came on, and the
+/// note it plays, if any: the id of the rack's channel and what the note is let go by
+/// (`channel.noteOn`'s `hold`, past the MIDI keys, so that it never ends a note a keyboard plays
+/// on the same channel). A key that lands on no channel is held too, so that its key-up is the
+/// preview's as well.
+pub(crate) struct Previewed {
+    port: Arc<str>,
+    midi: u8,
+    key: u8,
+    note: Option<(u32, u8)>,
+}
+
+/// Ends the note a held key of the rack preview plays, on the channel it plays wherever that is
+/// in the rack by now (one that is gone took its note with it).
+fn let_go(app: &mut LoopcraftApp, note: Option<(u32, u8)>) {
+    let Some((id, hold)) = note else { return };
+    if let Some(channel) = app.session.project.channels.iter().position(|ch| ch.id == id) {
+        app.exec("channel.noteOff", json!({"channel": channel, "hold": hold}));
+    }
+}
+
+/// A key of a MIDI input that the rack preview holds, let go or pressed again, ends its note: by
+/// the way it started, whatever the preview's channel or the performance pads take by now.
+/// Whether that was all the key did (it came up).
+pub(crate) fn release(app: &mut LoopcraftApp, port: &str, note: MidiNote) -> bool {
+    let Some(at) = app.previewed.iter().position(|p| &*p.port == port && p.midi == note.channel && p.key == note.key) else {
+        return false;
+    };
+    let held = app.previewed.swap_remove(at);
+    let_go(app, held.note);
+    note.vel == 0
+}
+
+/// Ends preview notes on ports outside the retained set: the MIDI inputs were connected again, and the key-up
+/// of a key held through that may never come (its device was unplugged, or another took its name).
+pub(crate) fn release_except(app: &mut LoopcraftApp, kept: &std::collections::BTreeSet<String>) {
+    // Keep the key's route until its key-up or next strike, even after its voice has ended.
+    for i in 0..app.previewed.len() {
+        if kept.contains(&*app.previewed[i].port) {
+            continue;
+        }
+        let note = app.previewed[i].note.take();
+        let_go(app, note);
+    }
+}
+
+/// A key going down on the rack preview's MIDI channel (Settings ▸ MIDI) plays the channel it
+/// lands on ([`preview_channel`]) at the pitch its steps play, until it comes up ([`release`]).
+/// A release on this channel belongs to melodic playback only if that input started the note.
+pub(crate) fn midi(app: &mut LoopcraftApp, port: &Arc<str>, note: MidiNote) -> bool {
+    if prefs::rack_preview_channel() != Some(note.channel) {
+        return false;
+    }
+    if note.vel == 0 {
+        return !app.owns_melodic_note(port, note);
+    }
+    let target = preview_channel(&app.session, note.key).and_then(|channel| Some((channel, app.session.project.channels.get(channel)?.id)));
+    // Each held note of a channel is let go by a hold of its own.
+    let note_of = target.and_then(|(channel, id)| {
+        let hold = (128..crate::piano::PREVIEW_HOLD).find(|hold| !app.previewed.iter().any(|p| p.note == Some((id, *hold))))?;
+        Some((channel, id, hold))
+    });
+    if let Some((channel, _, hold)) = note_of {
+        let vel = f32::from(prefs::velocity_of(port).apply(note.vel)) / 127.0;
+        app.exec("channel.noteOn", json!({"channel": channel, "key": ROOT_KEY, "vel": vel, "hold": hold}));
+    }
+    app.previewed.push(Previewed { port: port.clone(), midi: note.channel, key: note.key, note: note_of.map(|(_, id, hold)| (id, hold)) });
+    true
 }
 
 /// The most keys of a chord one arpeggio runs over, as the renderer has it.
@@ -748,15 +856,32 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let notes = ch.map_or(&no_notes, |ch| notes_of(ch.id));
         for step in 0..steps {
             let r = Rect::from_min_max(pos2(rect.left() + beats.x(step), strip.top()), pos2(rect.left() + beats.x(step) + 13.0, strip.bottom()));
-            let resp =
-                widgets::hit(app, ui, &format!("rack.graph.bar{step}"), r, Sense::click(), "Graph: click or drag across the bars to set each step's value");
+            let note = steps::in_cell(notes, step).and_then(|at| notes.get(at));
+            // A column with no note has nothing to turn, so it takes no Tab stop; a sweep may still begin on it.
+            let sense = if note.is_some() { Sense::click() } else { Sense::CLICK };
+            let resp = widgets::hit(app, ui, &format!("rack.graph.bar{step}"), r, sense, "Graph: click or drag across the bars to set each step's value");
             widgets::sunken(&p, r, 2.0, t::INSET_DARK());
             let inner = r.shrink(2.0);
             if graph_kind.bipolar() {
                 p.line_segment([inner.left_center(), inner.right_center()], t::line(t::TEXT_DIM().gamma_multiply(0.45)));
             }
-            let Some(note) = steps::in_cell(notes, step).and_then(|at| notes.get(at)) else { continue };
+            // A bar is a slider named by its step, which the arrows turn as they turn a knob.
+            widgets::access(app, ui, resp.id, |node| {
+                node.set_label(format!("{label}, step {}", step + 1));
+                match note.map(|n| graph_kind.frac(n)) {
+                    Some(frac) => focus::slider(node, frac, Some(graph_kind.reading(frac))),
+                    None => node.set_role(egui::accesskit::Role::Label),
+                }
+            });
+            let Some(note) = note else { continue };
             let frac = graph_kind.frac(note);
+            let nudged = app.focus.nudge(ui, &resp).map(|nudge| {
+                let to = nudge.of(frac, graph_kind.rest());
+                match (nudge, graph_kind.choices()) {
+                    (focus::Nudge::By(_), Some(choices)) if to != frac => (frac + (to - frac).signum() / choices as f32).clamp(0.0, 1.0),
+                    _ => to,
+                }
+            });
             let (y, base) = (inner.bottom() - frac * inner.height(), if graph_kind.bipolar() { inner.center().y } else { inner.bottom() });
             let color = widgets::tint(if beats.alt(step) { t::STEP_B_ON() } else { t::STEP_A_ON() }, 0.2 * widgets::hover(&p, &resp));
             p.rect_filled(Rect::from_two_pos(pos2(inner.left(), base), pos2(inner.right(), y)), 0.0, color.gamma_multiply(0.55));
@@ -769,7 +894,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // Only the column counts, so a sweep above or below the strip pins the value.
             let painted = press.filter(|d| !d.secondary && d.began_on(ui, "rack.bars", &resp));
             let at = painted.and_then(|d| d.crossing(r.x_range())).or_else(|| resp.clicked().then(|| resp.interact_pointer_pos()).flatten().map(|at| at.y));
-            let value = at.map(|y| graph_kind.value(((inner.bottom() - y) / inner.height()).clamp(0.0, 1.0)));
+            let value = nudged.or_else(|| at.map(|y| ((inner.bottom() - y) / inner.height()).clamp(0.0, 1.0))).map(|frac| graph_kind.value(frac));
             if let Some(value) = value.filter(|v| (v - graph_kind.value(frac)).abs() > 1e-4) {
                 let mut params = json!({"channel": channel, "step": step, "drag": painted.map(|d| d.key("bars"))});
                 params[param] = json!(value);
@@ -1071,6 +1196,171 @@ mod tests {
         }
     }
 
+    /// Two MIDI keyboards, "A" and "B", that deliver what the test plays on them.
+    #[derive(Clone, Default)]
+    struct Keys(std::rc::Rc<std::cell::RefCell<Vec<(&'static str, [u8; 3])>>>);
+
+    impl crate::midi::MidiInputHost for Keys {
+        fn ports(&self) -> Vec<String> {
+            vec!["A".into(), "B".into()]
+        }
+
+        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<(Arc<str>, crate::midi::MidiEvent)> {
+            self.0.borrow_mut().drain(..).filter_map(|(port, message)| Some((port.into(), crate::midi::MidiEvent::parse(&message)?))).collect()
+        }
+    }
+
+    /// The pitches of the kit's samplers: each plays a tone of its own.
+    const KIT: [f32; 3] = [300.0, 450.0, 675.0];
+
+    /// The app with a kit of three samplers, the rows the rack shows, the first of them selected,
+    /// and the rack preview on MIDI channel 10; the keyboards it listens to, and where the kit is.
+    fn kit() -> (LoopcraftApp, Keys, usize) {
+        crate::rig::scratch_data();
+        let mut session = Session::default();
+        let rate = 48_000;
+        for (n, hz) in KIT.into_iter().enumerate() {
+            let tone = (0..10 * rate).map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin()).collect();
+            session.add_sample(&format!("tone{n}"), loopcraft_dsp::AudioBuffer { sample_rate: rate, channels: vec![tone] });
+            session.execute("channel.add", &json!({"kind": "sampler", "sample": format!("tone{n}")})).unwrap();
+        }
+        let kit = session.project.channels.len() - KIT.len();
+        let keys = Keys::default();
+        let mut app = LoopcraftApp::new(session).with_midi_input(Box::new(keys.clone()));
+        for row in &mut Arc::make_mut(&mut app.session.project).channels[kit..] {
+            row.group = "Kit".into();
+        }
+        app.session.view.rack.filter = Some("Kit".into());
+        app.session.channel = kit;
+        app.exec("options.set", json!({"midi_rack_preview": 10}));
+        (app, keys, kit)
+    }
+
+    /// Plays `message` on keyboard `port`, as the app takes MIDI in a frame.
+    fn send(app: &mut LoopcraftApp, keys: &Keys, port: &'static str, message: [u8; 3]) {
+        keys.0.borrow_mut().push((port, message));
+        app.midi_input();
+    }
+
+    /// The pitch the app sounds, in Hz, from what it renders next (0 in silence).
+    fn pitch(app: &LoopcraftApp) -> f32 {
+        let rate = loopcraft_engine::DEFAULT_SAMPLE_RATE;
+        let mut block = vec![0.0f32; 2 * (rate / 4.0) as usize];
+        // A quarter second past the attack resolves zero crossings to within 2 Hz.
+        app.session.with_renderer(|r| (0..2).for_each(|_| r.render(&mut block)));
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        if left.iter().all(|s| s.abs() < 1e-3) {
+            return 0.0;
+        }
+        let crossings = left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        crossings as f32 / 2.0 / (left.len() as f32 / rate)
+    }
+
+    fn near(heard: f32, hz: f32) -> bool {
+        (heard - hz).abs() < hz * 0.03
+    }
+
+    /// How many voices still sound a second on.
+    fn settled(app: &LoopcraftApp) -> usize {
+        let mut block = vec![0.0f32; 2 * 4800];
+        app.session.with_renderer(|r| {
+            (0..10).for_each(|_| r.render(&mut block));
+            r.voice_count()
+        })
+    }
+
+    #[test]
+    fn adjacent_keys_on_the_rack_preview_channel_play_the_rows_in_order() {
+        let (mut app, keys, kit) = kit();
+        // Three adjacent keys from C4 play the three rows in order, each at the pitch of its steps.
+        for (key, hz) in [48, 49, 50].into_iter().zip(KIT) {
+            send(&mut app, &keys, "A", [0x99, key, 100]);
+            let heard = pitch(&app);
+            assert!(near(heard, hz), "key {key}: {heard} Hz, not {hz}");
+            send(&mut app, &keys, "A", [0x89, key, 0]);
+            assert_eq!(settled(&app), 0, "key {key} let go");
+        }
+        // Keys past the rows play nothing.
+        for key in [47, 51] {
+            send(&mut app, &keys, "A", [0x99, key, 100]);
+            assert_eq!(pitch(&app), 0.0, "key {key}");
+        }
+        // The same keys on another MIDI channel play the selected sampler at their own pitches.
+        for (key, hz) in [(48, KIT[0] / 2.0), (49, KIT[0] / 2.0 * 2f32.powf(1.0 / 12.0)), (50, KIT[0] / 2.0 * 2f32.powf(2.0 / 12.0))] {
+            send(&mut app, &keys, "A", [0x90, key, 100]);
+            let heard = pitch(&app);
+            assert!(near(heard, hz), "key {key}: {heard} Hz, not {hz}");
+            assert!(app.held.iter().any(|held| held.0 == key && held.1.index(&app.session.project) == Some(kit)));
+            send(&mut app, &keys, "A", [0x80, key, 0]);
+            assert_eq!(settled(&app), 0, "key {key} let go");
+        }
+    }
+
+    #[test]
+    fn rack_preview_notes_end_by_the_way_they_started() {
+        let (mut app, keys, _) = kit();
+        let voices = |app: &LoopcraftApp| app.session.with_renderer(|r| r.voice_count());
+        // C4 previews the selected sampler at its own pitch; C5 on another MIDI channel plays it
+        // there too. Letting go of either leaves the other sounding.
+        for first in [[0x80, 60, 0], [0x89, 48, 0]] {
+            send(&mut app, &keys, "A", [0x99, 48, 100]);
+            send(&mut app, &keys, "A", [0x90, 60, 100]);
+            assert_eq!(voices(&app), 2);
+            send(&mut app, &keys, "A", first);
+            assert_eq!(settled(&app), 1, "{first:?} let go of its own note only");
+            assert!(near(pitch(&app), KIT[0]));
+            let other = if first[1] == 60 { [0x89, 48, 0] } else { [0x80, 60, 0] };
+            send(&mut app, &keys, "A", other);
+            assert_eq!(settled(&app), 0);
+        }
+        // The same key on two keyboards: each lets go of its own.
+        send(&mut app, &keys, "A", [0x99, 49, 100]);
+        send(&mut app, &keys, "B", [0x99, 49, 100]);
+        assert_eq!(voices(&app), 2);
+        send(&mut app, &keys, "A", [0x89, 49, 0]);
+        assert_eq!(settled(&app), 1);
+        send(&mut app, &keys, "B", [0x89, 49, 0]);
+        assert_eq!(settled(&app), 0);
+        // A preview held while the preview moves away, or the performance pads take its MIDI
+        // channel, still ends with its key, and leaves a keyboard's note alone.
+        send(&mut app, &keys, "A", [0x90, 72, 100]);
+        for reroute in [json!({"midi_rack_preview": 0}), json!({"midi_rack_preview": 3})] {
+            app.exec("options.set", json!({"midi_rack_preview": 10}));
+            send(&mut app, &keys, "A", [0x99, 50, 100]);
+            app.exec("options.set", reroute);
+            send(&mut app, &keys, "A", [0x89, 50, 0]);
+            assert_eq!(settled(&app), 1);
+        }
+        send(&mut app, &keys, "A", [0x80, 72, 0]);
+        assert_eq!(settled(&app), 0);
+        app.exec("options.set", json!({"midi_rack_preview": 10}));
+        // A key of the preview's channel that lands on no row is the preview's going up too: it
+        // leaves the same key held on another MIDI channel sounding.
+        send(&mut app, &keys, "A", [0x90, 51, 100]);
+        send(&mut app, &keys, "A", [0x99, 51, 100]);
+        send(&mut app, &keys, "A", [0x89, 51, 0]);
+        assert_eq!(settled(&app), 1);
+        send(&mut app, &keys, "A", [0x80, 51, 0]);
+        assert_eq!(settled(&app), 0);
+        // The performance pads take the preview's channel while it and a keyboard's note sound:
+        // the preview's key-up still ends its own note only.
+        app.exec("tools.performanceMode", json!({}));
+        app.exec("perform.midi", json!({"channel": 5}));
+        send(&mut app, &keys, "A", [0x90, 72, 100]);
+        send(&mut app, &keys, "A", [0x99, 50, 100]);
+        assert_eq!(voices(&app), 2);
+        app.exec("perform.midi", json!({"channel": 10}));
+        send(&mut app, &keys, "A", [0x89, 50, 0]);
+        assert_eq!(settled(&app), 1);
+        assert!(app.previewed.is_empty());
+        send(&mut app, &keys, "A", [0x80, 72, 0]);
+        assert_eq!(settled(&app), 0);
+    }
+
     #[test]
     fn selected_samplers_become_a_kit_from_the_row_menu() {
         let mut session = Session::default();
@@ -1094,5 +1384,53 @@ mod tests {
         let project = &rig.app().session.project;
         let kit = &project.channels[last - 1].plugin;
         assert!(project.channels.len() == last && kit.kind == PluginKind::DrumPads && kit.samples[..2] == ["kick", "snare"], "{}", rig.app().status);
+    }
+
+    #[test]
+    fn the_graph_editors_bars_are_sliders_named_by_their_step_that_the_arrows_turn() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut session = Session::default();
+        for step in [0, 2] {
+            session.execute("channel.step", &json!({"channel": 0, "step": step, "on": true})).unwrap();
+        }
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let graph = egui::Id::unique("rack.graph");
+        rig.h.ctx.data_mut(|d| d.insert_temp(graph, true));
+        rig.frames(4);
+        let notes = |rig: &crate::rig::Rig| {
+            let s = &rig.app().session;
+            s.project.patterns[0].notes[&s.project.channels[0].id].iter().map(|n| ((n.vel * 100.0).round(), n.key)).collect::<Vec<_>>()
+        };
+        let undo = |rig: &crate::rig::Rig| rig.app().session.history().0.len();
+        let bar = rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3");
+        assert_eq!(bar.value().as_deref(), Some("78%"));
+        bar.focus();
+        rig.frames(3);
+        let before = undo(&rig);
+        for key in [egui::Key::ArrowUp, egui::Key::ArrowUp] {
+            rig.h.key_press(key);
+            rig.frames(4);
+        }
+        assert_eq!((notes(&rig), undo(&rig) - before), (vec![(78.0, ROOT_KEY), (80.0, ROOT_KEY)], 2), "a step's velocity, an undo step a key");
+        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3").value().as_deref(), Some("80%"));
+
+        // Tab goes from one note's bar to the next, over the empty columns between them.
+        rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 1").focus();
+        rig.frames(3);
+        rig.h.key_press(egui::Key::Tab);
+        rig.frames(3);
+        assert!(rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3").is_focused(), "Tab skips the empty step 2");
+        assert!(rig.h.query_by_role_and_label(Role::Button, "Velocity, step 2").is_none(), "an empty column is no control");
+
+        // A pitch goes a semitone a key, however small a hundredth of the bar is.
+        rig.h.ctx.data_mut(|d| d.insert_temp(graph, Graph::Pitch));
+        rig.frames(4);
+        rig.h.get_by_role_and_label(Role::Slider, "Pitch, step 1").focus();
+        rig.frames(3);
+        rig.h.key_press(egui::Key::ArrowUp);
+        rig.frames(4);
+        assert_eq!(notes(&rig), [(78.0, ROOT_KEY + 1), (80.0, ROOT_KEY)]);
+        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Pitch, step 1").value().as_deref(), Some("+1 semitone"));
     }
 }

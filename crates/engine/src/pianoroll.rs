@@ -1247,7 +1247,7 @@ impl Default for State {
             snap_typing: false,
             ghost_lock: true,
             velocity_shade: true,
-            key_height: 13.0,
+            key_height: if cfg!(target_os = "android") { 20.0 } else { 13.0 },
             keyboard_range: None,
             range: None,
             dialog: None,

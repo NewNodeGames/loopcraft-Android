@@ -38,6 +38,8 @@ egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true, features = ["links"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "19c7739dcc45458722cb2c3767f0cf9ea3f9e568" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

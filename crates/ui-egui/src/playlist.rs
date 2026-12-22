@@ -145,6 +145,10 @@ pub(crate) struct View {
     pub(crate) overview: overview::State,
     /// When the wheel last turned a track's height, and the part of a notch it has turned since.
     wheel: (f64, f32),
+    /// Single-finger empty-grid state (pan vs tap-to-insert) while in touch mode.
+    touch_empty: Option<widgets::TouchEmpty>,
+    /// True from the start of a two-finger pinch until every finger lifts.
+    touch_pinching: bool,
 }
 
 impl Default for View {
@@ -173,6 +177,8 @@ impl Default for View {
             markers: markerlane::State::default(),
             overview: overview::State::default(),
             wheel: (f64::NEG_INFINITY, 0.0),
+            touch_empty: None,
+            touch_pinching: false,
         }
     }
 }
@@ -1279,6 +1285,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     };
     // The menu buttons on the clips' title bars; they take the pointer after the grid, so on top of it.
     let mut menu_buttons: Vec<(usize, Rect)> = Vec::new();
+    let mut resize_flags: Vec<(usize, Rect, Rect)> = Vec::new();
     // The fade handles of the audio clips, likewise: clip, whether it is the fade out, and where.
     let mut fade_handles: Vec<(usize, bool, Rect)> = Vec::new();
     // And their gain handles; and the clips in sight that fade out, which may cross into another.
@@ -1318,6 +1325,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // Two rings, the text colour inside its opposite: one of them stands out on any clip.
             g.rect_stroke(cr, 3.0, Stroke::new(3.0, t::WINDOW()), StrokeKind::Inside);
             g.rect_stroke(cr, 3.0, Stroke::new(2.0, t::TEXT()), StrokeKind::Inside);
+            if app.touch_mode
+                && let Some((visual, hit)) = widgets::touch_resize_flag(cr, grid)
+            {
+                resize_flags.push((i, visual, hit));
+            }
         }
         if clip.group != 0 {
             // A bracket along the foot: this clip moves with its group.
@@ -1415,6 +1427,17 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         x.extend(lines.map(|(corner, ticks, shape)| {
             Shape::line(fade_line(corner, ticks * ppt, ar.top() + CLIP_TITLE + 1.0, ar.bottom(), shape), Stroke::new(1.2, t::TEXT()))
         }));
+    }
+
+    // Keep large multi-selections uncluttered by showing only the last visible resize flag.
+    if resize_flags.len() > 8 {
+        let last = resize_flags.pop();
+        resize_flags.clear();
+        resize_flags.extend(last);
+    }
+    for (i, visual, _) in &resize_flags {
+        let active = matches!(app.playlist.drag, Some(Drag::Resize { clip, left: false }) if clip == *i);
+        widgets::paint_touch_resize_flag(&g, *visual, active);
     }
 
     // Playhead (the playlist follows song mode only).
@@ -1689,18 +1712,80 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let ClipSource::Automation { index } = c.source else { return None };
         Some((i, index, autocurve::hit(&curve_of(c, cr), project.automation.get(index)?, pos)?))
     };
+    let flag_at = |pos: Pos2| resize_flags.iter().rev().find(|(.., hit)| hit.contains(pos)).map(|(i, ..)| *i);
+    // Two-finger pinch-zoom and two-finger pan anchored at the pinch centre.
+    let (multi, any_touches, now_time) = ui.input(|i| (i.multi_touch(), i.any_touches(), i.time));
+    let mut pinching_now = false;
+    if let Some(mt) = multi
+        && mt.num_touches >= 2
+        && (app.playlist.touch_pinching || grid.contains(mt.center_pos))
+    {
+        pinching_now = true;
+        app.playlist.touch_pinching = true;
+        app.playlist.touch_empty = None;
+        app.playlist.drag = None;
+        let zx = mt.zoom_delta_2d.x.clamp(0.5, 2.0);
+        let new_ppt = (ppt * zx).clamp(ZOOM.0, ZOOM.1);
+        let anchor_tick = scroll + (mt.center_pos.x - grid.left()) / ppt;
+        app.playlist.px_per_tick = new_ppt;
+        app.playlist.scroll = (anchor_tick - (mt.center_pos.x + mt.translation_delta.x - grid.left()) / new_ppt).max(0.0);
+        app.playlist.scroll_y = (scroll_y - mt.translation_delta.y).clamp(0.0, max_scroll_y);
+    } else if !any_touches {
+        app.playlist.touch_pinching = false;
+    }
+    let touch_draw_empty = app.touch_mode && tool == Tool::Draw && !ctrl && !menu_open;
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let (mut raw_press, mut raw_release) = (None, None);
+    ui.input(|i| {
+        for e in &i.raw.events {
+            if let egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } = *e {
+                if pressed {
+                    raw_press = Some(pos);
+                    raw_release = None;
+                } else if raw_press.is_some() {
+                    raw_release = raw_release.or(Some(pos));
+                }
+            }
+        }
+    });
+    let down = ui.input(|i| i.pointer.primary_down());
+    let started_at_empty = raw_press.filter(|&at| {
+        touch_draw_empty
+            && !app.playlist.touch_pinching
+            && grid.contains(at)
+            && ctx.layer_id_at(at) == Some(layer)
+            && flag_at(at).is_none()
+            && clip_at(at).is_none()
+    });
+    if !touch_draw_empty || app.playlist.touch_pinching || menu_open {
+        app.playlist.touch_empty = None;
+    }
+    // Pressing the touch resize flag on a selected clip starts a right-edge resize immediately,
+    // even before the pointer moves past drag slop or when pressing outside the clip's narrow edge.
+    let touch_flag_press = raw_press
+        .filter(|_| app.touch_mode && !ctrl && !menu_open && !app.playlist.touch_pinching && matches!(tool, Tool::Draw | Tool::Select))
+        .and_then(|at| flag_at(at).map(|clip| (at, clip)))
+        .filter(|(at, _)| ctx.layer_id_at(*at) == Some(layer));
+    if let Some((_, clip)) = touch_flag_press {
+        app.playlist.touch_empty = None;
+        app.playlist.drag = Some(Drag::Resize { clip, left: false });
+    }
     let key = app.drag_key("clip");
-    let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !menu_open && resp.drag_started_by(PointerButton::Primary));
+    let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !menu_open && !app.playlist.touch_pinching && resp.drag_started_by(PointerButton::Primary));
     if let Some(origin) = pressed_at {
-        let point = point_at(origin).filter(|_| tool == Tool::Draw && !ctrl);
+        let on_flag = if app.touch_mode && !ctrl && matches!(tool, Tool::Draw | Tool::Select) { flag_at(origin) } else { None };
+        let point = point_at(origin).filter(|_| on_flag.is_none() && tool == Tool::Draw && !ctrl);
         // Step drawing takes a drag that starts on an automation clip's curve, not its title bar or edges.
-        let step = clip_at(origin).filter(|_| tool == Tool::Draw && !ctrl && app.session.view.arrange.step_draw).and_then(|(clip, cr, c)| match c.source {
+        let step = clip_at(origin).filter(|_| on_flag.is_none() && tool == Tool::Draw && !ctrl && app.session.view.arrange.step_draw).and_then(|(clip, cr, c)| match c.source {
             ClipSource::Automation { index } if edge_at(origin.x, cr).is_none() && origin.y > cr.top() + CLIP_TITLE => {
                 Some(Drag::Step { clip, automation: index, end: c.end(), tick: tick_of(origin.x).max(0.0), level: curve_of(c, cr).level(origin.y) })
             }
             _ => None,
         });
-        app.playlist.drag = match (tool, clip_at(origin)) {
+        app.playlist.drag = if let Some(clip) = on_flag {
+            Some(Drag::Resize { clip, left: false })
+        } else {
+        match (tool, clip_at(origin)) {
             _ if point.is_some() => point.map(|(clip, automation, hit)| Drag::Curve { clip, automation, hit }),
             _ if step.is_some() => {
                 app.playlist.stroke = StepStroke::default();
@@ -1714,8 +1799,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 let step = laid.and_then(|clip| app.session.project.clips.get(clip)).map(|c| c.len.max(1));
                 step.zip(track).map(|(step, track)| Drag::Paint { origin: start, step, last: (track, 0) })
             }
-            // The pencil on empty space places a clip and keeps hold of it.
-            (Tool::Draw, None) if !ctrl => {
+            // The pencil on empty space places a clip and keeps hold of it (desktop/mouse only;
+            // in touch mode single-finger drag pans and a quick tap inserts via `step_touch_empty`).
+            (Tool::Draw, None) if !ctrl && !app.touch_mode => {
                 app.playlist.selected.clear();
                 let clip = lane_of(origin.y).and_then(|track| app.place_clip(track, on_grid(tick_of(origin.x)), Some(&key)));
                 clip.map(|clip| Drag::Move { clip, grab: tick_of(origin.x) - on_grid(tick_of(origin.x)) as f32 })
@@ -1750,7 +1836,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             (Tool::Select, None) => Some(Drag::Band { origin }),
             (_, None) if ctrl => Some(Drag::Band { origin }),
             _ => None,
+        }
         };
+    }
+    if touch_draw_empty && !app.playlist.touch_pinching && app.playlist.drag.is_none() {
+        let touch_ptr = raw_release.or_else(|| resp.interact_pointer_pos()).or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        match widgets::step_touch_empty(&mut app.playlist.touch_empty, started_at_empty, touch_ptr, down, now_time) {
+            widgets::TouchEmptyOut::Idle => {}
+            widgets::TouchEmptyOut::Pan(delta) => {
+                app.playlist.scroll = (app.playlist.scroll - delta.x / ppt).max(0.0);
+                app.playlist.scroll_y = (app.playlist.scroll_y - delta.y).clamp(0.0, max_scroll_y);
+            }
+            widgets::TouchEmptyOut::Tap(tap_pos) => {
+                app.playlist.selected.clear();
+                if let Some(track) = lane_of(tap_pos.y)
+                    && let Some(clip) = app.place_clip(track, on_grid(tick_of(tap_pos.x)), None)
+                {
+                    app.playlist.selected = vec![clip];
+                }
+            }
+        }
     }
     // The final pointer move may arrive in the same frame as release.
     let take_release = matches!(app.playlist.drag, Some(Drag::Step { .. } | Drag::Stretch { .. }));
@@ -1892,13 +1997,15 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
         }
         app.playlist.drag = None;
+    } else if matches!(app.playlist.drag, Some(Drag::Resize { .. })) && !down {
+        app.playlist.drag = None;
     }
     // A click with the delete tool takes the clip under it; its drags are swept with the right button's, below.
     if let Some((i, ..)) = click_at.filter(|_| deleting).and_then(clip_at) {
         app.playlist.selected.clear();
         app.exec("playlist.removeClips", json!({"clips": [i], "inSight": true}));
     }
-    if let Some(pos) = click_at.filter(|_| !menu_open) {
+    if let Some(pos) = click_at.filter(|&pos| !menu_open && !app.playlist.touch_pinching && !(app.touch_mode && flag_at(pos).is_some())) {
         // A second click in quick succession (a third counts the click before the pair with it). Only
         // the click before it can have added the point it takes back.
         let twice = resp.double_clicked() || resp.triple_clicked();
@@ -1961,7 +2068,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     _ => {}
                 }
             }
-            (Tool::Draw | Tool::Paint, None) if !ctrl => {
+            (Tool::Draw | Tool::Paint, None) if !ctrl && !(app.touch_mode && tool == Tool::Draw) => {
                 app.playlist.selected.clear();
                 if let Some(track) = lane_of(pos.y) {
                     app.place_clip(track, on_grid(tick_of(pos.x)), None);
@@ -2294,7 +2401,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     // (Alt turns the wheel to the tracks' heights.)
-    if resp.hovered() && !alt {
+    if !pinching_now && resp.hovered() && !alt {
         let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
         let view = &mut app.playlist;
         if zoom != 1.0 {
@@ -3537,5 +3644,82 @@ mod tests {
         let (clips, _, open) = send("ui.click", json!({"id": "piano.dialog.go"}), "");
         assert!(!open && clips[1].audio.transpose == 1.0 && (clips[1].audio.stretch - 1.05).abs() < 1e-6 && clips[1].len == 806, "{:?}", clips[1]);
         assert!(clips[1].audio.keep_length && !clips[0].audio.keep_length, "the switch reaches the clip");
+    }
+
+    #[test]
+    fn touch_mode_pan_tap_resize_flag_and_pinch_zoom_playlist() {
+        let mut session = Session::default();
+        session.view = loopcraft_engine::View { browser: false, channel_rack: false, mixer: false, playlist: true, piano_roll: false, ..loopcraft_engine::View::default() };
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().set_touch_mode(true);
+        rig.h.state_mut().playlist.scroll = 192.0;
+        rig.h.state_mut().playlist.scroll_y = 40.0;
+        rig.frames(3);
+        let grid = rig.rect("playlist.grid");
+        let clips_before = rig.app().session.project.clips.len();
+
+        // 1. Single-finger drag on empty grid pans without placing a clip.
+        let (sx0, sy0) = (rig.app().playlist.scroll, rig.app().playlist.scroll_y);
+        let p0 = pos2(grid.left() + 260.0, grid.top() + 140.0);
+        rig.h.event(egui::Event::PointerMoved(p0));
+        rig.h.event(egui::Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        rig.frames(2);
+        for step in 1..=4 {
+            rig.h.event(egui::Event::PointerMoved(p0 + vec2(-20.0 * step as f32, -8.0 * step as f32)));
+            rig.frames(1);
+        }
+        rig.h.event(egui::Event::PointerButton { pos: p0 + vec2(-80.0, -32.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        rig.frames(2);
+        assert_eq!(rig.app().session.project.clips.len(), clips_before, "empty-grid touch drag must not place a clip");
+        assert!(rig.app().playlist.scroll > sx0, "dragging left scrolls forward: {} vs {}", rig.app().playlist.scroll, sx0);
+        assert!(rig.app().playlist.scroll_y > sy0, "dragging up scrolls down: {} vs {}", rig.app().playlist.scroll_y, sy0);
+
+        // 2. Quick tap on empty grid places one clip and auto-selects it.
+        let tap = pos2(grid.left() + 200.0, grid.top() + 140.0);
+        rig.h.event(egui::Event::PointerMoved(tap));
+        rig.h.event(egui::Event::PointerButton { pos: tap, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        rig.h.event(egui::Event::PointerButton { pos: tap, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        rig.frames(3);
+        assert_eq!(rig.app().session.project.clips.len(), clips_before + 1, "quick touch tap places one clip");
+        assert_eq!(rig.app().playlist.selected.len(), 1, "placed clip stays selected so its resize flag appears");
+
+        // 3. Dragging the right-edge resize flag resizes the selected clip.
+        let idx = rig.app().playlist.selected[0];
+        let cr = rig.rect(&format!("playlist.clip{idx}"));
+        let len0 = rig.app().session.project.clips[idx].len;
+        let grab = pos2(cr.right() + 8.0, cr.center().y);
+        rig.h.event(egui::Event::PointerMoved(grab));
+        rig.h.event(egui::Event::PointerButton { pos: grab, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        rig.frames(2);
+        for step in 1..=4 {
+            rig.h.event(egui::Event::PointerMoved(grab + vec2(30.0 * step as f32, 0.0)));
+            rig.frames(1);
+        }
+        rig.h.event(egui::Event::PointerButton { pos: grab + vec2(120.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        rig.frames(2);
+        assert!(rig.app().session.project.clips[idx].len > len0, "dragging touch resize flag lengthens clip: {} vs {}", rig.app().session.project.clips[idx].len, len0);
+
+        // 4. Two-finger pinch zooms horizontally without placing another clip.
+        let count_before = rig.app().session.project.clips.len();
+        let ppt_before = rig.app().playlist.px_per_tick;
+        let c = grid.center();
+        let touch = |id: u64, phase: egui::TouchPhase, pos: Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        rig.h.event(touch(1, egui::TouchPhase::Start, c - vec2(40.0, 0.0)));
+        rig.h.event(touch(2, egui::TouchPhase::Start, c + vec2(40.0, 0.0)));
+        rig.frames(1);
+        rig.h.event(touch(1, egui::TouchPhase::Move, c - vec2(90.0, 0.0)));
+        rig.h.event(touch(2, egui::TouchPhase::Move, c + vec2(90.0, 0.0)));
+        rig.frames(2);
+        rig.h.event(touch(1, egui::TouchPhase::End, c - vec2(90.0, 0.0)));
+        rig.h.event(touch(2, egui::TouchPhase::End, c + vec2(90.0, 0.0)));
+        rig.frames(2);
+        assert!(rig.app().playlist.px_per_tick > ppt_before, "pinch spread zooms playlist in: {} vs {}", rig.app().playlist.px_per_tick, ppt_before);
+        assert_eq!(rig.app().session.project.clips.len(), count_before, "pinch zoom must never place a clip");
     }
 }

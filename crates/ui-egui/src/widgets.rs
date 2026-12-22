@@ -1590,6 +1590,122 @@ pub fn meter(p: &egui::Painter, rect: Rect, levels: [f32; 2]) {
     }
 }
 
+/// Finger drift (in logical points) that turns a single-finger press on empty grid space into
+/// a pan gesture rather than inserting a note or clip on release.
+pub(crate) const TOUCH_PAN_SLOP_PT: f32 = 8.0;
+/// Maximum duration (in seconds) for a stationary tap on empty grid space to insert a note/clip;
+/// strictly shorter than the Android long-press threshold (0.45 s) so opening a context menu never
+/// drops a stray note or clip when lifted.
+pub(crate) const TOUCH_TAP_MAX_SECS: f64 = 0.42;
+
+/// State of a single-finger press on empty grid space while in touch mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TouchEmpty {
+    Pending { origin: Pos2, started_at: f64 },
+    Panning { last: Pos2 },
+}
+
+/// Outcome of advancing [`TouchEmpty`] for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TouchEmptyOut {
+    Idle,
+    Pan(egui::Vec2),
+    Tap(Pos2),
+}
+
+/// Advances a single-finger empty-grid gesture (tap-to-insert vs drag-to-pan).
+/// Callers clear `state` to `None` whenever a multi-touch pinch begins or the gesture is cancelled.
+pub(crate) fn step_touch_empty(
+    state: &mut Option<TouchEmpty>,
+    started_at_empty: Option<Pos2>,
+    pointer: Option<Pos2>,
+    down: bool,
+    now: f64,
+) -> TouchEmptyOut {
+    if state.is_none()
+        && let Some(origin) = started_at_empty
+    {
+        if down {
+            *state = Some(TouchEmpty::Pending { origin, started_at: now });
+            return TouchEmptyOut::Idle;
+        }
+        return if pointer.is_none_or(|p| p.distance(origin) <= TOUCH_PAN_SLOP_PT) {
+            TouchEmptyOut::Tap(origin)
+        } else {
+            TouchEmptyOut::Idle
+        };
+    }
+
+    match *state {
+        None => TouchEmptyOut::Idle,
+        Some(TouchEmpty::Pending { origin, started_at }) => {
+            if !down {
+                *state = None;
+                let within_slop = pointer.is_none_or(|p| p.distance(origin) <= TOUCH_PAN_SLOP_PT);
+                if within_slop && now - started_at < TOUCH_TAP_MAX_SECS {
+                    TouchEmptyOut::Tap(origin)
+                } else {
+                    TouchEmptyOut::Idle
+                }
+            } else if let Some(p) = pointer
+                && p.distance(origin) > TOUCH_PAN_SLOP_PT
+            {
+                *state = Some(TouchEmpty::Panning { last: p });
+                TouchEmptyOut::Pan(p - origin)
+            } else {
+                TouchEmptyOut::Idle
+            }
+        }
+        Some(TouchEmpty::Panning { last }) => {
+            if !down {
+                *state = None;
+                TouchEmptyOut::Idle
+            } else if let Some(p) = pointer {
+                let delta = p - last;
+                *state = Some(TouchEmpty::Panning { last: p });
+                TouchEmptyOut::Pan(delta)
+            } else {
+                TouchEmptyOut::Idle
+            }
+        }
+    }
+}
+
+/// Computes `(visual_rect, hit_rect)` for the right-edge resize flag shown on a selected note or
+/// clip in touch mode. Returns `None` when the item's right edge is scrolled outside `bounds`.
+pub(crate) fn touch_resize_flag(item: Rect, bounds: Rect) -> Option<(Rect, Rect)> {
+    if !bounds.is_positive() || !bounds.x_range().expand(4.0).contains(item.right()) || !bounds.y_range().intersects(item.y_range()) {
+        return None;
+    }
+    let w = 18.0_f32.min(bounds.width());
+    let h = item.height().clamp(22.0, 32.0).min(bounds.height());
+    let left = (item.right() - 2.0).clamp(bounds.left(), (bounds.right() - w).max(bounds.left()));
+    let cy = item.center().y.clamp(bounds.top() + h * 0.5, bounds.bottom() - h * 0.5);
+    let visual = Rect::from_min_size(pos2(left, cy - h * 0.5), vec2(w, h));
+    let hit = visual.expand2(vec2(6.0, 4.0)).intersect(bounds);
+    Some((visual, hit))
+}
+
+/// Draws a high-contrast right-edge resize flag tab for touch resizing.
+pub(crate) fn paint_touch_resize_flag(p: &egui::Painter, visual: Rect, active: bool) {
+    let fill = if active { t::ACCENT() } else { mix(t::ACCENT(), t::WINDOW(), 0.2) };
+    let border = if active { Color32::WHITE } else { t::TEXT() };
+    let glyph = ink(fill);
+    let r = egui::CornerRadius::same(4);
+    p.rect_filled(visual.translate(vec2(1.0, 1.0)), r, Color32::from_black_alpha(95));
+    p.rect_filled(visual, r, fill);
+    p.rect_stroke(visual, r, Stroke::new(if active { 1.5 } else { 1.0 }, border), StrokeKind::Inside);
+    let c = visual.center();
+    let half = (visual.height() * 0.26).clamp(3.0, 6.5);
+    // Two vertical grip lines + subtle right arrow chevron indicating right-edge length drag.
+    for dx in [-4.0, -1.0] {
+        p.line_segment([pos2(c.x + dx, c.y - half), pos2(c.x + dx, c.y + half)], Stroke::new(1.3, glyph));
+    }
+    let tip = pos2(c.x + 5.0, c.y);
+    p.line_segment([pos2(c.x + 2.0, c.y - 3.5), tip], Stroke::new(1.4, glyph));
+    p.line_segment([tip, pos2(c.x + 2.0, c.y + 3.5)], Stroke::new(1.4, glyph));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,5 +1762,43 @@ mod tests {
         for fill in SWATCHES.map(t::rgb_of).into_iter().chain([Color32::BLACK, Color32::WHITE]) {
             assert!(bright(ink(fill)).abs_diff(bright(fill)) > 250, "{fill:?}");
         }
+    }
+
+    #[test]
+    fn touch_empty_distinguishes_tap_pan_and_long_press() {
+        let origin = pos2(100.0, 100.0);
+        // Fast stationary tap across two frames emits Tap.
+        let mut st = None;
+        assert_eq!(step_touch_empty(&mut st, Some(origin), Some(origin), true, 0.0), TouchEmptyOut::Idle);
+        assert_eq!(step_touch_empty(&mut st, None, Some(origin + vec2(3.0, -2.0)), false, 0.12), TouchEmptyOut::Tap(origin));
+        assert_eq!(st, None);
+
+        // Same-frame tap emits Tap immediately.
+        assert_eq!(step_touch_empty(&mut st, Some(origin), Some(origin), false, 0.2), TouchEmptyOut::Tap(origin));
+
+        // Dragging past slop pans and never emits Tap on lift.
+        assert_eq!(step_touch_empty(&mut st, Some(origin), Some(origin), true, 1.0), TouchEmptyOut::Idle);
+        let moved = origin + vec2(15.0, -4.0);
+        assert_eq!(step_touch_empty(&mut st, None, Some(moved), true, 1.05), TouchEmptyOut::Pan(vec2(15.0, -4.0)));
+        assert_eq!(step_touch_empty(&mut st, None, Some(moved + vec2(5.0, 2.0)), true, 1.1), TouchEmptyOut::Pan(vec2(5.0, 2.0)));
+        assert_eq!(step_touch_empty(&mut st, None, Some(moved + vec2(5.0, 2.0)), false, 1.15), TouchEmptyOut::Idle);
+        assert_eq!(st, None);
+
+        // Stationary hold reaching long-press threshold cancels Tap.
+        assert_eq!(step_touch_empty(&mut st, Some(origin), Some(origin), true, 2.0), TouchEmptyOut::Idle);
+        assert_eq!(step_touch_empty(&mut st, None, Some(origin), false, 2.5), TouchEmptyOut::Idle);
+    }
+
+    #[test]
+    fn touch_resize_flag_clamps_to_bounds_and_hides_when_offscreen() {
+        let bounds = Rect::from_min_max(pos2(50.0, 20.0), pos2(350.0, 220.0));
+        let narrow = Rect::from_min_max(pos2(120.0, 60.0), pos2(128.0, 72.0));
+        let (visual, hit) = touch_resize_flag(narrow, bounds).expect("visible narrow item should have a flag");
+        assert!(bounds.contains_rect(visual));
+        assert!(bounds.contains_rect(hit));
+        assert!(hit.width() >= 28.0 && hit.height() >= 28.0, "generous hit rect: {hit:?}");
+
+        let offscreen = Rect::from_min_max(pos2(400.0, 60.0), pos2(460.0, 80.0));
+        assert!(touch_resize_flag(offscreen, bounds).is_none());
     }
 }

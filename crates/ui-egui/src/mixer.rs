@@ -212,6 +212,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::MIXER());
     let (strips, fx) = rect.split_left_right_at_x(rect.right() - FX_W);
+    // In touch mode a one-finger swipe across the strips takes the mixer sideways with it: the
+    // drag lands on this background unless a fader, knob or other control above it takes it, and
+    // a tap still clicks whatever it is on.
+    let swiped = app
+        .touch_mode
+        .then(|| ui.interact(strips, ui.scope_id().with("mixer.pan"), Sense::click_and_drag()));
     let m = metrics(app.session.view.mixer_layout);
     let (count, selected) = (app.session.project.mixer.len(), app.session.insert);
     // The master is pinned; the lane beside it holds the other strips, as far as they are scrolled.
@@ -230,6 +236,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // There is nothing to scroll up and down here: the wheel goes along the strips either way.
         let delta = ui.input(|i| i.smooth_scroll_delta);
         state.scroll -= delta.x + delta.y;
+    }
+    // A finger dragged across the strips moves them with it; the controls above keep their drags.
+    if let Some(bg) = &swiped
+        && bg.dragged()
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        state.scroll -= bg.drag_delta().x;
     }
     state.scroll = state.scroll.clamp(0.0, (total - page).max(0.0));
     let scroll = state.scroll;
@@ -849,7 +862,9 @@ fn empty_slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, insert: usize,
         let edit = ui.add(egui::TextEdit::singleline(&mut app.mixer.search).hint_text("Search effects…").desired_width(150.0).char_limit(40));
         app.register(&format!("{menu}.search"), edit.rect);
         // The caret stays in the search box: the list is typed into, then clicked.
-        if !edit.has_focus() {
+        // Skip auto-focus in touch mode so tapping an empty mixer slot does not pop up the soft
+        // keyboard over the effects list; tapping the search box itself still focuses it.
+        if !app.touch_mode && !edit.has_focus() {
             edit.request_focus();
         }
         let query = app.mixer.search.trim().to_lowercase();
@@ -1001,6 +1016,34 @@ mod tests {
             click(&mut h, &format!("mixer.{target}.send"), Modifiers::NONE);
             assert!(h.state().session.project.mixer[1].sends.iter().any(|s| s.to == target && s.level > 0.0));
         }
+    }
+
+    #[test]
+    fn a_touch_swipe_across_the_strips_pans_the_mixer_sideways() {
+        let mut h = harness();
+        h.state_mut().set_touch_mode(true);
+        run(&mut h, "mixer.select", json!({"insert": 1}));
+        // A fader under the finger still moves: the strips' controls keep their own drags.
+        let fader = rect(&h, "mixer.2.volume");
+        let volume = h.state().session.project.mixer[2].volume;
+        drag(&mut h, fader.center(), vec2(0.0, 10.0));
+        assert!(h.state().session.project.mixer[2].volume < volume, "the fader still moves under touch");
+        // Between the master and the first strip there is no control: a swipe there takes the tracks.
+        let master = rect(&h, "mixer.0.select");
+        let from = pos2(master.right() + GAP / 2.0, master.bottom() + 40.0);
+        let scroll0 = h.state().mixer.scroll;
+        drag(&mut h, from, vec2(-80.0, 0.0));
+        let scrolled = h.state().mixer.scroll;
+        assert!(scrolled > scroll0, "the swipe brings later tracks in: {scroll0} -> {scrolled}");
+        // A tap on a strip's head selects it: a tap is not a swipe.
+        click(&mut h, "mixer.0.select", Modifiers::NONE);
+        assert_eq!(h.state().session.insert, 0, "the tap selects the master");
+        assert_eq!(h.state().mixer.scroll, scrolled, "the tap does not pan");
+        // With a mouse the same swipe leaves the scroll where it was.
+        h.state_mut().set_touch_mode(false);
+        h.run_steps(1);
+        drag(&mut h, from, vec2(-80.0, 0.0));
+        assert_eq!(h.state().mixer.scroll, scrolled, "a mouse drag does not pan");
     }
 
     #[test]

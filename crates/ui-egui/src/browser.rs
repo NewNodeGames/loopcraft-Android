@@ -857,12 +857,12 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
             };
             // A file in the folder tree is in its folder already.
             let browse: &[&str] = if node.id.starts_with("browser.file.") { &[] } else { &[BROWSE] };
-            // The web build has no file manager to show anything in.
-            [own, star, browse, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
+            // The web and Android builds have no desktop file manager to show anything in.
+            [own, star, browse, if cfg!(any(target_arch = "wasm32", target_os = "android")) { &[] } else { &[REVEAL] }].concat()
         }
-        // (The web build has no folders to write processed files into.)
+        // (The web and Android builds have no folders to write processed files into directly.)
         Kind::Dir { root, .. } => {
-            [&["Rescan"][..], if cfg!(target_arch = "wasm32") { &[] } else { &[PROCESS] }, if *root { &["Remove folder"] } else { &[] }].concat()
+            [&["Rescan"][..], if cfg!(any(target_arch = "wasm32", target_os = "android")) { &[] } else { &[PROCESS] }, if *root { &["Remove folder"] } else { &[] }].concat()
         }
         Kind::Run { menu, .. } if node.taggable() => std::iter::once(*menu).filter(|menu| !menu.is_empty()).chain(star.iter().copied()).collect(),
         _ => return None,
@@ -1116,7 +1116,7 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
             }
         }
         (Kind::AddFolder, Act::Click | Act::Open) => {
-            if let Some(path) = app.pick(crate::FileDialog::ExportFolder) {
+            if let Some(path) = app.pick(crate::FileDialog::AddFolder) {
                 app.exec("browser.addFolder", json!({"path": path}));
             }
         }
@@ -1330,7 +1330,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             }
         }
         Some("addFolder") => {
-            if let Some(path) = app.pick(crate::FileDialog::ExportFolder) {
+            if let Some(path) = app.pick(crate::FileDialog::AddFolder) {
                 app.exec("browser.addFolder", json!({"path": path}));
             }
         }
@@ -1420,7 +1420,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         Some(Kind::File(path, _) | Kind::Dir { path, .. }) => Some(path.clone()),
         _ => None,
     };
-    if !cfg!(target_arch = "wasm32") {
+    if !cfg!(any(target_arch = "wasm32", target_os = "android")) {
         let hint = "Show the selected file or folder in the file manager";
         let ink = if place.is_some() { t::TEXT_DIM() } else { t::TEXT_DIM().gamma_multiply(0.4) };
         if widgets::bare_button(app, ui, "browser.reveal", folder, widgets::Icon::Folder, false, ink, hint).clicked()

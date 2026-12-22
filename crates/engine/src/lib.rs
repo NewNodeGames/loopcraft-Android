@@ -269,7 +269,7 @@ impl Default for View {
             rack: steps::State::default(),
             automation: autoedit::State::default(),
             layout: views::Layout::default(),
-            floating: views::Floating::default(),
+            floating: if cfg!(target_os = "android") { views::Floating::WINDOWS } else { views::Floating::default() },
             frames: views::Frames::default(),
             snap: views::Snap::default(),
         }

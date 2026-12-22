@@ -208,7 +208,11 @@ pub struct Floating {
 }
 
 impl Floating {
-    /// As the windows layout starts out: the channel rack floats over the others, maximised.
+    /// As the windows layout starts out: the channel rack floats over the others on desktop,
+    /// and starts maximised alongside the other windows on Android.
+    #[cfg(target_os = "android")]
+    pub const WINDOWS: Floating = Floating { playlist: false, piano_roll: false, channel_rack: false, mixer: false };
+    #[cfg(not(target_os = "android"))]
     pub const WINDOWS: Floating = Floating { playlist: false, piano_roll: false, channel_rack: true, mixer: false };
 }
 
@@ -217,10 +221,12 @@ impl Floating {
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     /// Windows over the workspace, each floating or maximised in it, the one clicked in front.
+    /// Default on Android so each editor gets the full landscape screen.
+    #[cfg_attr(target_os = "android", default)]
     Windows,
     /// The playlist and piano roll as tabs on the left, the channel rack over the mixer in a column
     /// on the right.
-    #[default]
+    #[cfg_attr(not(target_os = "android"), default)]
     Tiled,
 }
 

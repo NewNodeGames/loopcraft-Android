@@ -294,6 +294,10 @@ pub(crate) struct View {
     /// it rotated (`None`: all of them) and the project it left: the next rotation of the same
     /// notes goes round the same span while nothing has changed.
     rotated: Option<(std::sync::Arc<Project>, (usize, usize), Option<Vec<usize>>, u64)>,
+    /// Single-finger empty-grid state (pan vs tap-to-insert) while in touch mode.
+    touch_empty: Option<widgets::TouchEmpty>,
+    /// True from the start of a two-finger pinch until every finger lifts.
+    touch_pinching: bool,
 }
 
 /// The project revision, pattern and channel a grid command's words were said in.
@@ -354,6 +358,8 @@ impl Default for View {
             said: None,
             keys_in: (0, 0),
             rotated: None,
+            touch_empty: None,
+            touch_pinching: false,
         }
     }
 }
@@ -1355,6 +1361,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         (_, Some(stretch)) if stretch.within == (ch.id, pattern) => stretch.indexes.clone(),
         _ => Vec::new(),
     };
+    let mut resize_flags: Vec<(usize, Rect, Rect)> = Vec::new();
     for (i, n) in notes.iter().enumerate().filter(|(_, n)| in_sight(n)) {
         let nr = note_rect(n);
         app.register(&format!("piano.note{i}"), nr.intersect(grid));
@@ -1366,6 +1373,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         });
         if resize_group.contains(&i) {
             g.rect_stroke(nr, 3.0, line(color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
+            if app.touch_mode
+                && chosen.contains(&i)
+                && let Some((visual, hit)) = widgets::touch_resize_flag(nr, grid)
+            {
+                resize_flags.push((i, visual, hit));
+            }
             continue;
         }
         // Shaded, a note is as bright as it is loud.
@@ -1380,6 +1393,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         if chosen.contains(&i) {
             g.rect_stroke(nr, 3.0, Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
+            if app.touch_mode
+                && let Some((visual, hit)) = widgets::touch_resize_flag(nr, grid)
+            {
+                resize_flags.push((i, visual, hit));
+            }
         }
         let inside = g.with_clip_rect(nr.intersect(grid));
         // Named where there is room for the name.
@@ -1396,6 +1414,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let (left, top, s) = (nr.left() + 1.0, nr.top() + 1.0, (key_h * 0.5).clamp(4.0, 7.0));
             inside.add(Shape::convex_polygon(vec![pos2(left, top), pos2(left + s, top), pos2(left, top + s)], ink, Stroke::NONE));
         }
+    }
+    // Keep large multi-selections (e.g. Select All) uncluttered by showing only the last visible flag.
+    if resize_flags.len() > 8 {
+        let last = resize_flags.pop();
+        resize_flags.clear();
+        resize_flags.extend(last);
+    }
+    for (i, visual, _) in &resize_flags {
+        let active = matches!(app.piano.drag, Some(Drag::Resize { index, .. }) if index == *i);
+        widgets::paint_touch_resize_flag(&g, *visual, active);
     }
     let reach = lane.x_range().expand(4.0);
     v.extend(notes.iter().map(|n| (n, x_of(n.start as f32))).filter(|(_, x)| reach.contains(*x)).flat_map(|(n, x)| {
@@ -1635,6 +1663,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     };
     // Pressed here, note `n` is resized rather than moved.
     let on_end = |pos: Pos2, n: &Note| pos.x > note_rect(n).right() - EDGE;
+    // Touch resize flag on a selected note (checked before note/empty hits).
+    let flag_at = |pos: Pos2| resize_flags.iter().rev().find(|(.., hit)| hit.contains(pos)).map(|(i, ..)| *i);
     // A ghost note that can be grabbed: unlocked, and with none of this channel's notes over it.
     let ghost_at = |pos: Pos2| ghosts.iter().rev().find(|(_, n)| !set.ghost_lock && note_at(pos).is_none() && note_rect(n).contains(pos)).map(|(i, _)| *i);
     // The pointer is the tool in hand; the delete tool while a sweep lasts. Over a note's right
@@ -1644,7 +1674,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         widgets::tool_cursor(ui, pos, Tool::Delete);
     } else if let Some(pos) = resp.hover_pos() {
         let resizing = matches!(app.piano.drag, Some(Drag::Resize { .. }));
-        let edge = !ctrl && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) && note_at(pos).is_some_and(|(_, n)| on_end(pos, n));
+        let edge = !ctrl && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) && (flag_at(pos).is_some() || note_at(pos).is_some_and(|(_, n)| on_end(pos, n)));
         if resizing || edge {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         } else if ghost_at(pos).is_some() {
@@ -1703,11 +1733,59 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             tool == Tool::Slice && !m.command && !menu_open && grid.contains(*at) && ctx.layer_id_at(*at) == Some(layer) && ghost_at(*at).is_none()
         })
         .map(|(origin, _)| Drag::Slice { origin, within: (ch.id, pattern) });
-    // A press at `at` on the right edge of one of `list` (the channel's notes as the press finds
+    // Two-finger pinch-zoom and two-finger pan anchored at the pinch centre.
+    // Takes priority over dragging, resizing, and empty-grid tap-to-insert.
+    let (multi, any_touches, now_time) = ui.input(|i| (i.multi_touch(), i.any_touches(), i.time));
+    let mut pinching_now = false;
+    if let Some(mt) = multi
+        && mt.num_touches >= 2
+        && (app.piano.touch_pinching || grid.contains(mt.center_pos))
+    {
+        pinching_now = true;
+        app.piano.touch_pinching = true;
+        app.piano.touch_empty = None;
+        app.piano.drag = None;
+        app.piano.edge_press = None;
+        let zx = mt.zoom_delta_2d.x.clamp(0.5, 2.0);
+        let zy = mt.zoom_delta_2d.y.clamp(0.5, 2.0);
+        let new_ppt = (ppt * zx).clamp(0.05, 8.0);
+        let new_kh = (key_h * zy).clamp(*KEY_HEIGHTS.start(), *KEY_HEIGHTS.end());
+        let anchor_tick = scroll + (mt.center_pos.x - grid.left()) / ppt;
+        let anchor_key = top_key - (mt.center_pos.y - grid.top()) / key_h;
+        app.piano.px_per_tick = new_ppt;
+        app.piano.scroll = (anchor_tick - (mt.center_pos.x + mt.translation_delta.x - grid.left()) / new_ppt).max(0.0);
+        app.session.view.piano.key_height = new_kh;
+        app.piano.top_key = (anchor_key + (mt.center_pos.y + mt.translation_delta.y - grid.top()) / new_kh).clamp((grid.height() / new_kh).min(127.0), 127.0);
+    } else if !any_touches {
+        app.piano.touch_pinching = false;
+    }
+    let touch_mode = app.touch_mode;
+    let touch_draw_empty = touch_mode && tool == Tool::Draw && !ctrl && !menu_open;
+    let started_at_empty = press_event
+        .filter(|(at, m)| {
+            touch_draw_empty
+                && !app.piano.touch_pinching
+                && !m.command
+                && grid.contains(*at)
+                && ctx.layer_id_at(*at) == Some(layer)
+                && flag_at(*at).is_none()
+                && note_at(*at).is_none()
+                && ghost_at(*at).is_none()
+        })
+        .map(|(at, _)| at);
+    if !touch_draw_empty || app.piano.touch_pinching || menu_open {
+        app.piano.touch_empty = None;
+    }
+    // A press at `at` on the right edge (or touch resize flag) of one of `list` (the channel's notes as the press finds
     // them), for a tool that resizes, and what it takes hold of with the selection `view` has.
     let edge_press_at = |at: Pos2, modifiers: Modifiers, list: &[Note], view: &View| {
         let mine = !menu_open && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) && grid.contains(at) && ctx.layer_id_at(at) == Some(layer);
-        let (index, _) = list.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(at)).filter(|(_, n)| mine && on_end(at, n))?;
+        let index = if let Some(i) = mine.then(|| touch_mode.then(|| flag_at(at)).flatten()).flatten() {
+            list.get(i)?;
+            i
+        } else {
+            list.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(at)).filter(|(_, n)| mine && on_end(at, n))?.0
+        };
         let selected = view.pressed(index, modifiers.shift);
         let group = if selected.contains(&index) { selected.clone() } else { vec![index] };
         let (ctrl, shift) = (modifiers.command, modifiers.shift);
@@ -1767,7 +1845,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // first, with its own release. A press that follows it in the frame is taken after that,
     // below, on the notes as it left them.
     let deferred = press_event.filter(|_| resizing || app.piano.edge_press.is_some());
-    if let Some((at, modifiers)) = press_event.filter(|_| deferred.is_none()) {
+    if let Some((at, modifiers)) = press_event.filter(|_| deferred.is_none() && !app.piano.touch_pinching) {
         // A new press: what the one before it let go of is done with.
         app.piano.resize_dropped = false;
         app.piano.edge_press = edge_press_at(at, modifiers, notes, &app.piano);
@@ -1797,13 +1875,23 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         app.piano.drag = Some(Drag::Resize { index: press.index, press_tick: press.tick, within: press.within });
     }
     // A press whose resize was let go of without a release (Escape) does nothing more, its release included.
-    let primary_press = !menu_open && !resizing && !edge_drag && !app.piano.resize_dropped && (resp.drag_started_by(PointerButton::Primary) || clicked);
+    let primary_press = !menu_open
+        && !resizing
+        && !edge_drag
+        && !app.piano.resize_dropped
+        && !app.piano.touch_pinching
+        && (resp.drag_started_by(PointerButton::Primary) || clicked);
     // A press on an edge let go without crossing a line is a click on the note it pressed, where
     // it pressed it, however far the pointer went from there.
     let edge_click = app.piano.edge_press.as_ref().filter(|_| released.is_some()).map(|press| (press.at, press.index));
     let pressed_at = edge_click.map(|(at, _)| at).or(origin).or(resp.interact_pointer_pos()).filter(|_| primary_press);
     let key = app.drag_key("note");
     if let Some(origin) = pressed_at {
+        // Ignore raw empty-space clicks while touch pan/tap owns the gesture.
+        let touch_owned_empty = touch_draw_empty && flag_at(origin).is_none() && note_at(origin).is_none() && ghost_at(origin).is_none();
+        if touch_owned_empty || (touch_draw_empty && app.piano.touch_empty.is_some()) {
+            // Handled by `widgets::step_touch_empty` below.
+        } else {
         // An edge click is on the note it pressed, wherever a scroll has taken it since (the notes
         // are as the press found them, or it was let go), and goes by the modifiers its release was
         // made with: they can change in the same frame.
@@ -1892,6 +1980,28 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         added.map(|index| Drag::Move { index, grab: tick_of(origin.x) - start as f32 })
                     };
                 }
+            }
+        }
+        }
+    }
+    if touch_draw_empty && !app.piano.touch_pinching && !resizing && !edge_drag && app.piano.edge_press.is_none() && app.piano.drag.is_none() {
+        let touch_ptr = after.map(|(p, _)| p).or_else(|| resp.interact_pointer_pos()).or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        match widgets::step_touch_empty(&mut app.piano.touch_empty, started_at_empty, touch_ptr, down, now_time) {
+            widgets::TouchEmptyOut::Idle => {}
+            widgets::TouchEmptyOut::Pan(delta) => {
+                app.piano.scroll = (app.piano.scroll - delta.x / ppt).max(0.0);
+                app.piano.top_key = top_row(app.piano.top_key + delta.y / key_h);
+            }
+            widgets::TouchEmptyOut::Tap(tap_pos) => {
+                let (start, pitch) = (snap(tick_of(tap_pos.x), snap_to), in_key(key_of(tap_pos.y)));
+                let mut params = json!({"channel": channel, "start": start, "key": pitch, "len": app.piano.note_len, "slide": set.slide, "porta": set.porta});
+                if stamping {
+                    (params["kind"], params["scale"]) = (json!(set.stamp), json!(run_scale));
+                    app.piano.selected = app.exec("note.stamp", params).map(|made| indexes_of(&made)).unwrap_or_default();
+                } else {
+                    app.piano.selected = app.exec("note.add", params).and_then(|v| v["index"].as_u64()).map(|i| vec![i as usize]).unwrap_or_default();
+                }
+                app.piano.selected_in = (channel, pattern);
             }
         }
     }
@@ -2341,7 +2451,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         None => {}
     }
 
-    if rect.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO)) && ui.rect_contains_pointer(rect) {
+    if !pinching_now && rect.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO)) && ui.rect_contains_pointer(rect) {
         let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
         // Ctrl+scroll zooms in time; with Alt as well, the height of the key rows.
         if zoom != 1.0 && alt {
@@ -5681,5 +5791,62 @@ mod tests {
             let vels = vels_of(&h, 0);
             assert!(vels[0] == 0.25 && vels[1] != 0.25, "Apply edits the Alt-clicked note alone (pressed at {at}): {vels:?}");
         }
+    }
+
+    #[test]
+    fn touch_mode_pan_tap_resize_flag_and_pinch_zoom_piano() {
+        let mut h = harness();
+        h.state_mut().set_touch_mode(true);
+        h.state_mut().piano.scroll = 120.0;
+        h.state_mut().piano.top_key = 84.0;
+        h.run_steps(2);
+
+        // 1. Single-finger drag on empty grid pans instead of creating a note.
+        let (scroll0, top0) = (h.state().piano.scroll, h.state().piano.top_key);
+        let start = cell(&h, 120.0, 72);
+        drag(&mut h, start, start + vec2(-60.0, 40.0));
+        assert!(notes(&h).is_empty(), "empty-grid touch drag must not insert a note");
+        assert!(h.state().piano.scroll > scroll0, "dragging left scrolls forward: {} vs {}", h.state().piano.scroll, scroll0);
+        assert!(h.state().piano.top_key > top0, "dragging down shifts higher keys into view: {} vs {}", h.state().piano.top_key, top0);
+
+        // 2. Clean fast tap on empty grid inserts a note and auto-selects it (exposing its resize flag).
+        let tap = cell(&h, 96.0, 64);
+        click_at(&mut h, tap, Modifiers::NONE);
+        assert_eq!(notes(&h).len(), 1, "quick touch tap inserts one note");
+        assert_eq!(h.state().piano.selected, vec![0], "newly inserted note stays selected for its resize flag");
+
+        // 3. Dragging the right-edge resize flag (even slightly outside the note body) resizes it.
+        let grid = rect_of(&h, "piano.grid");
+        let n = notes(&h)[0];
+        let ppt = h.state().piano.px_per_tick;
+        let kh = h.state().session.view.piano.key_height;
+        let note_right = grid.left() + ((n.0 + n.1) as f32 - h.state().piano.scroll) * ppt;
+        let note_mid_y = grid.top() + (h.state().piano.top_key - f32::from(n.2) + 0.5) * kh;
+        let flag_grab = pos2(note_right + 8.0, note_mid_y);
+        drag(&mut h, flag_grab, flag_grab + vec2(96.0, 0.0));
+        assert!(notes(&h)[0].1 > n.1, "dragging the touch resize flag lengthens the note: {} vs {}", notes(&h)[0].1, n.1);
+
+        // 4. Two-finger pinch zooms horizontally (and vertically) without inserting a note.
+        let count_before = notes(&h).len();
+        let ppt_before = h.state().piano.px_per_tick;
+        let c = grid.center();
+        let touch = |id: u64, phase: egui::TouchPhase, pos: Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        h.event(touch(1, egui::TouchPhase::Start, c - vec2(40.0, 0.0)));
+        h.event(touch(2, egui::TouchPhase::Start, c + vec2(40.0, 0.0)));
+        h.run_steps(1);
+        h.event(touch(1, egui::TouchPhase::Move, c - vec2(80.0, 0.0)));
+        h.event(touch(2, egui::TouchPhase::Move, c + vec2(80.0, 0.0)));
+        h.run_steps(2);
+        h.event(touch(1, egui::TouchPhase::End, c - vec2(80.0, 0.0)));
+        h.event(touch(2, egui::TouchPhase::End, c + vec2(80.0, 0.0)));
+        h.run_steps(2);
+        assert!(h.state().piano.px_per_tick > ppt_before, "spreading two fingers zooms in: {} vs {}", h.state().piano.px_per_tick, ppt_before);
+        assert_eq!(notes(&h).len(), count_before, "pinch zoom must never insert a note");
     }
 }

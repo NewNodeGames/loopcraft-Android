@@ -263,7 +263,11 @@ impl Playhead {
         if (self.span.0..self.span.1).contains(&begun) {
             let end = (self.pos + left * step).clamp(self.span.0 - 1.0, self.span.1);
             self.span = if step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
-            self.pos = end - step.signum() - age * step;
+            let start = end - step.signum();
+            // A head that starts past the loop runs away from it: it would be taken to have crossed
+            // the loop's edge, and be moved into it.
+            self.looped = self.looped.filter(|(a, b, _)| if step > 0.0 { start >= *a } else { start < *b });
+            self.pos = start - age * step;
         }
         self.step = -self.step;
     }

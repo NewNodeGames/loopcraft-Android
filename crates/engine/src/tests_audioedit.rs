@@ -107,6 +107,30 @@ fn closing_the_editor_or_moving_it_to_another_sample_applies_its_edits() {
 }
 
 #[test]
+fn a_refused_cut_leaves_the_last_copy_ready_to_paste() {
+    let (mut s, dir, _) = session("refused-cut");
+    let original = shown(&s);
+    run(&mut s, "audio.op", json!({"op": "copy", "from": 1000, "to": 1500}));
+    run(&mut s, "audio.select", json!({"from": 0, "to": original.frames()}));
+    assert!(s.execute("audio.op", &json!({"op": "cut"})).is_err());
+    assert_eq!(shown(&s), original);
+    assert!(!s.editor_pending());
+
+    run(&mut s, "audio.select", json!({"cursor": 0}));
+    run(&mut s, "audio.op", json!({"op": "paste"}));
+    let pasted = shown(&s);
+    assert_eq!(pasted.frames(), original.frames() + 500);
+    for (lane, before) in pasted.channels.iter().zip(&original.channels) {
+        assert_eq!(lane[..500], before[1000..1500]);
+        assert_eq!(lane[500..], before[..]);
+    }
+    run(&mut s, "audio.undo", json!({}));
+    assert_eq!(shown(&s), original);
+    assert_eq!(run(&mut s, "audio.op", json!({"op": "copy", "from": 0, "to": original.frames()}))["copied"], original.frames());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cut_copy_and_paste_work_within_a_sample_and_between_samples() {
     let (mut s, dir, _) = session("clipboard");
     let original = shown(&s);

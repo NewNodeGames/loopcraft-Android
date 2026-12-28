@@ -26,7 +26,10 @@ uses, which it refers to by path.
 New, Open, Recent, Revert, the demo songs and the templates replace the open project. So do a
 project file dropped on the window (or opened from the [browser](browser.md)) and a backup opened
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
-unless the save was cancelled), **Don't save** or **Cancel**.
+unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
+plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
+with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
+Save writes in place or first asks where.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
@@ -92,7 +95,8 @@ They start at the tempo of a new project. The ones with a master chain end in a 
 Maximizer with its ceiling at -1 dB.
 
 **File ▸ Save as template…** asks for a name and keeps the open project as a template of your own,
-in a `templates` folder in the user data folder. Yours are listed under the starters in **File ▸ New
+in a `templates` folder in the user data folder. If you already have a template of that name, it
+asks before replacing it. Yours are listed under the starters in **File ▸ New
 from template**, in alphabetical order, and open untitled as the starters do (unsaved work is asked
 about first). A command opens one with `file.newFromTemplate` and its name (`file.templates` lists
 every template); one of yours with the name of a starter is the one that command opens, and
@@ -218,7 +222,7 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 |---|---|---|
 | Format | WAV, FLAC, MP3, OGG, MIDI | WAV and FLAC hold the sound exactly; MP3 and OGG (Ogg Vorbis, desktop app only) are small copies; MIDI holds the notes |
 | Range | Full song, Pattern, Loop region | The loop region must be set in the playlist first |
-| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
+| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time, with the sound of the channels it plays when it is a Layer: that sound is in the Layer’s file, and a layered channel’s own file holds only its own notes and clips. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
 | Include master | on, off | With Mixer tracks, also write the full mix (normally `00 Master.wav`). Master effects applies to that file alone in this mode |
 | Sample rate | 44.1, 48, 88.2, 96 kHz | MP3: 44.1 or 48 kHz |
 | Bit depth | 16 bit, 24 bit, 32 bit float | FLAC: 16 or 24. MP3 and OGG show **Bitrate** instead: 128, 160, 192, 256 or 320 kbit/s |

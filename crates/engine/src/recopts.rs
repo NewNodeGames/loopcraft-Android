@@ -354,6 +354,13 @@ impl Live {
         }
     }
 
+    /// The step that began at `was` begins at `now`: a take in progress it is of goes back there.
+    pub(crate) fn take_begins_at(&mut self, was: &Arc<Project>, now: &Arc<Project>) {
+        if let Some(before) = self.pass.as_mut().and_then(|pass| pass.before.as_mut()).filter(|before| Arc::ptr_eq(before, was)) {
+            *before = now.clone();
+        }
+    }
+
     /// A nonzero ID to distinguish live notes sharing a channel and pitch.
     pub fn next_strike(&mut self) -> u64 {
         self.last_strike = self.last_strike.wrapping_add(1).max(1);
@@ -759,12 +766,14 @@ fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Opti
 fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
     s.with_renderer(Renderer::stop);
     s.live.cancelled = true;
-    // Only a take whose step is still in the history can be undone.
-    let before = s.live.pass.take().and_then(|pass| pass.before).filter(|before| s.undo.iter().any(|(old, ..)| Arc::ptr_eq(old, before)));
-    if let Some(before) = &before {
-        while !Arc::ptr_eq(&s.project, before) && s.step_history(true) {}
+    // Only a take whose step is still in the history can be undone. The steps are counted first: a
+    // step may bring the project back as a copy (with the plugin settings stored since), not as `before`.
+    let before = s.live.pass.take().and_then(|pass| pass.before);
+    let at = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, &before)));
+    for _ in 0..at.map_or(0, |at| s.undo.len() - at) {
+        s.step_history(true);
     }
-    Ok(json!({"notes": before.is_some()}))
+    Ok(json!({"notes": at.is_some()}))
 }
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.

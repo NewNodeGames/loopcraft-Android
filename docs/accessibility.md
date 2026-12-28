@@ -29,7 +29,7 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   is connected, and every description is written inside a closure that does not run otherwise.
 - The keyboard model is the framework's focus policy (Tab order, arrow groups, the menu bar's
   keys); `crates/ui-egui/src/tests_keyboard.rs` holds LoopCraft's keyboard tests. Beyond Tab and
-  the arrows it has the menu bar (F10, Alt and a letter, the arrows and
+  the arrows it has the menu bar (F10, Alt and a letter except on macOS, the arrows and
   letters in a menu), grids (a rack row's steps and controls, the drum pads, the playlist's pattern
   list and all its track headers are one Tab stop each, walked by the arrows; the mixer's strips
   are walked the same way) and the cursors of the piano roll and the playlist. The Enter or Space
@@ -62,7 +62,7 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | 1.4.4 Resize text | Yes | **Interface scale** to 200% (250% from `options.set`). At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
 | 1.4.11 Non-text contrast (3:1) | With **High contrast** | Control outlines, the accent and the lights, tested as above. The focus ring is at least 3:1 on every panel with or without it |
 | 1.4.13 Content on hover | Yes | Hints show in the hint bar, not in pop-ups over the content |
-| 2.1.1 Keyboard | Mostly | Every registered control can be focused and pressed; sliders turn from the arrows; the menu bar opens with F10 or Alt and a letter; drum pads are struck by Enter or Space; the lines on a sampler's or a pad's waveform move by the arrows. Notes and clips are written, selected, moved, lengthened and removed with a cursor on the grid, and a clip's start is trimmed there too; both grids' editing keys are commands, rebound like any shortcut. Not from the keyboard: the start of a note apart from its end, fades and gain handles, automation points in the playlist, the velocity lane, the ruler's time selection, and drag-only handles (the dock divider) |
+| 2.1.1 Keyboard | Mostly | Every registered control can be focused and pressed; sliders turn from the arrows; the menu bar opens with F10, or with Alt and a letter except on macOS; drum pads are struck by Enter or Space; the lines on a sampler's or a pad's waveform move by the arrows. Notes and clips are written, selected, moved, lengthened and removed with a cursor on the grid, and a clip's start is trimmed there too; both grids' editing keys are commands, rebound like any shortcut. Not from the keyboard: the start of a note apart from its end, fades and gain handles, automation points in the playlist, the velocity lane, the ruler's time selection, and drag-only handles (the dock divider) |
 | 2.1.2 No keyboard trap | Yes | Tab leaves every panel; Ctrl+F6 goes round them (to the tab in front, where two share a place); Escape lets go; closing a window or a menu gives the keyboard back to what opened it (tested) |
 | 2.1.4 Character key shortcuts | Yes | Every shortcut can be rebound or removed, and the typing keyboard can be switched off. Letters jump to a menu's entries only while the keyboard is in that menu |
 | 2.3.3 Animation from interactions (AAA) | With **Reduce motion** | No fades, easing or smooth scrolling. The playhead and the meters still move: they are the information |
@@ -76,7 +76,7 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 
 | Panel | Keyboard | Screen reader |
 |---|---|---|
-| Menus, toolbar, hint bar | Full: F10 or Alt and a letter for the bar; arrows, Home, End and letters in a menu; Right and Left for submenus and the next menu; Escape a level at a time | Full |
+| Menus, toolbar, hint bar | Full: F10 for the bar, or Alt and a letter except on macOS; arrows, Home, End and letters in a menu; Right and Left for submenus and the next menu; Escape a level at a time | Full |
 | Browser | Full (from its search field, or with the pointer over it and nothing focused, the arrows also walk a cursor of its own) | Rows are tree items with their name and whether they are current; no levels |
 | Channel rack | Full. A row is two Tab stops (its controls, its steps); the arrows walk along a row and from row to row, Ctrl+Left and Ctrl+Right a beat of steps, Home and End to the row's ends. The mixer-track box is not set from the keyboard | Full; a step tells its place in the row |
 | Mixer | Full: Left and Right go to the same control of the next strip (the mixer scrolls along), Up and Down along a strip, Tab through every control; the effect slots by Tab | Full; meters are not told |
@@ -114,7 +114,7 @@ their drawing is their hit area:
    only a drag moves: a note's start, fades, gain, automation points, the velocity lane.
 3. Groups in the tree (a rack row, a mixer strip, a window's page) instead of names that repeat the owner.
 4. The Menu key (the windowing layer does not deliver it), and Alt alone to reach the menu bar
-   (F10 does, and Alt with a menu's letter; Alt+T is Add time marker until it is rebound).
+   (F10 does, and Alt with a menu's letter except on macOS; Alt+T is Add time marker until it is rebound).
 5. Following the system's own high-contrast, text-scale and reduced-motion settings instead of
    asking in the settings window.
 6. The web build: it paints into a canvas and publishes no accessibility tree.

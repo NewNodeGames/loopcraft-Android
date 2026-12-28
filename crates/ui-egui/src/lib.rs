@@ -326,6 +326,13 @@ fn on_a_grid(id: &str) -> bool {
     loopcraft_engine::gridkeys::on_grid(id) || COMMANDS.iter().any(|c| c.id == id && (prefs::on_playlist(c) || !c.scope.is_empty()))
 }
 
+/// What a command's result warns about (a file it could not read or play, a setting it could not
+/// save, what it left out of a project), for the status line; empty for none.
+fn warned(v: &Value) -> String {
+    let said: Vec<&str> = v["warning"].as_str().into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+    said.join("; ")
+}
+
 /// `secs` as the hint bar and the song position show real time: minutes:seconds:centiseconds,
 /// `0:04:00`. A whole centisecond that float arithmetic leaves a hair short of stays whole.
 pub(crate) fn clock_time(secs: f64) -> String {
@@ -654,6 +661,15 @@ impl LoopcraftApp {
             pick: None,
             dialogs: craft::ui::dialog::DialogHost::new(),
             pending: Default::default(),
+        }
+    }
+
+    /// Shows what a command the host ran before the window opened (the project it was started on)
+    /// warns about, as the app shows it for one it runs.
+    pub fn show_warnings(&mut self, result: &Value) {
+        let said = warned(result);
+        if !said.is_empty() {
+            self.status = said;
         }
     }
 
@@ -1103,9 +1119,7 @@ impl LoopcraftApp {
                 }
                 // What the command did but warns about (a file it could not read or play, a setting
                 // it could not save) is shown as an error would be: the command still did what it could.
-                let warned: Vec<&str> =
-                    v["warning"].as_str().into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
-                self.status = warned.join("; ");
+                self.status = warned(&v);
                 // A plugin added by hand opens its editor. (A command from outside does not come
                 // this way, and a channel made for a file is not asked to show its knobs.)
                 let added = match id {
@@ -2116,7 +2130,7 @@ impl eframe::App for LoopcraftApp {
             self.send_program_changes();
             self.record_pass();
             self.keyboards();
-            self.midi_output();
+            self.midi_output(self.now);
             self.record_audio();
             plugin::follow_windows(self);
             let outputs = self.settings.outputs;

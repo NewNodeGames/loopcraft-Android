@@ -37,7 +37,7 @@ use craft::ui::style::{StyleCx, TypeRole};
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use loopcraft_engine::views::Snap;
 use loopcraft_engine::{Held, prefs};
-use loopcraft_project::{Channel, ClipSource, MAX_TICK, Project};
+use loopcraft_project::{AudioProps, Channel, ClipSource, MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use crate::grid::{self, MusicGrid, at};
@@ -313,7 +313,27 @@ struct ClipDrag {
     revision: u64,
     /// A speed limit can keep a stretched clip longer than the request.
     stretch_from: Option<u32>,
+    reversed_from: Option<ReversedDrag>,
 }
+
+/// What the trims and slips of a reversed clip are worked out from.
+#[derive(Clone)]
+struct ReversedDrag {
+    /// The clip at the press, or as another command placed it during the drag.
+    whole: loopcraft_project::Clip,
+    /// How far the drag had come by `whole`.
+    done: i64,
+    /// Where the press was, while `whole` is the clip as it was there.
+    pressed: Option<PointerSpot>,
+    /// Where the drag last left the clip: anywhere else, another command placed it.
+    left: ClipPlace,
+}
+
+/// A clip's start, length and offset, and the whole play it is a part of.
+type ClipPlace = (u32, u32, u32, Option<loopcraft_project::Untrimmed>);
+
+/// How far across the screen the pointer is, and the time the view starts at.
+type PointerSpot = (f32, craft::time::Tick);
 
 /// Clips held by the body of one of them: they follow the pointer over time and tracks.
 struct Carried {
@@ -383,6 +403,9 @@ pub(crate) struct View {
     /// Selected clip indexes, valid for the clips of the project `held` keeps.
     pub selected: Vec<usize>,
     dragged: Option<ClipDrag>,
+    /// The drag a fade handle is held in, by its merge key, the clip as that drag found it, and
+    /// the time under the pointer where its press began.
+    fade_drag: Option<(String, AudioProps, Option<Tick>)>,
     /// The key of the Alt+wheel turn over a track header in progress, and the pointed track's height when it began.
     pub turn: Option<(String, f32)>,
     /// The Paint stroke in progress: where it lays its copies.
@@ -429,6 +452,7 @@ impl Default for View {
             picks_held: Held::default(),
             selected: Vec::new(),
             dragged: None,
+            fade_drag: None,
             turn: None,
             painting: None,
             held: Held::default(),

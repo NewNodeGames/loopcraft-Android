@@ -58,15 +58,12 @@ enum Chosen {
 pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
     let chosen = RefCell::new(Vec::new());
     let files = Env::of(ui).view().shell().caps.contains(Caps::FILE_SYSTEM);
+    let letters = !Env::of(ui).view().os().is_mac();
     {
         let chosen = &chosen;
         let titles = MENUS
             .iter()
-            .map(|&(top, key)| {
-                MenuTitle::new(top, move |ui: &mut Ui| menu(ui, top, key, files, chosen))
-                    .automation_key(key)
-                    .hint(format!("Open the {top} menu; Alt+{} opens it from the keyboard", top.chars().next().unwrap_or_default()))
-            })
+            .map(|&(top, key)| MenuTitle::new(top, move |ui: &mut Ui| menu(ui, top, key, files, chosen)).automation_key(key).hint(title_hint(top, letters)))
             .collect();
         with_env(
             ui,
@@ -75,12 +72,22 @@ pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
                 env.values.set(pad).set(MenuTitleRole::new(craft::ui::style::TypeRole::Body));
             },
             |ui| {
-                let _ = MenuBar::new("Main menu", titles).show(ui);
+                // In the window on macOS too: LoopCraft puts no menus in the system's menu bar.
+                let _ = MenuBar::new("Main menu", titles).in_view(true).show(ui);
             },
         );
     }
     for chosen in chosen.into_inner() {
         apply(app, ui, chosen);
+    }
+}
+
+/// The hint of the menu titled `top`. `letters`: whether Alt and its first letter open it, which
+/// they don't on macOS.
+fn title_hint(top: &str, letters: bool) -> String {
+    match top.chars().next() {
+        Some(letter) if letters => format!("Open the {top} menu; Alt+{letter} opens it from the keyboard"),
+        _ => format!("Open the {top} menu; F10 puts the keyboard on the menus"),
     }
 }
 

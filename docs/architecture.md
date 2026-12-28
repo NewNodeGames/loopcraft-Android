@@ -69,9 +69,14 @@ full scale and repeatable). `cargo test -p loopcraft-engine --test fuzz -- --ign
 
 Every user-visible action is a `Command` in `crates/engine/src/commands.rs`. `Session::execute`:
 
-1. keeps the current `Arc<Project>`;
+1. keeps the current `Arc<Project>`. Before a save with a file to write to (`file.save`,
+   `file.saveAs`, `file.saveNewVersion`), it first stores the installed plugins' current state in
+   the open project and keeps that project: what a save stores is no edit, so it makes no undo
+   step, keeps the redo, and leaves the project saved. A gesture under way and a running script
+   start their step from the stored state too;
 2. runs the command, which edits through `Arc::make_mut` (copy-on-write);
-3. on error, restores the kept project, so a failed command changes nothing;
+3. on error, restores the project as it was before anything was stored, so a failed command,
+   a failed save included, changes nothing;
 4. on success, if the project changed, pushes the kept project as an undo step. Passing
    `"drag": "<key>"` merges a continuous gesture into one step;
 5. hands the new project to the renderer.

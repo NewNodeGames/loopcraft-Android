@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use super::tests::biggest_step;
 use super::*;
-use loopcraft_project::{AutoPoint, AutomationClip, Channel, Clip, EffectSlot, Note, Plugin, PluginKind, STEP, convolution as cv, sampler};
+use loopcraft_project::{AutoPoint, AutomationClip, Channel, Clip, EffectSlot, Note, Plugin, PluginKind, STEP, Untrimmed, convolution as cv, sampler};
 
 /// Two bars with everything the realtime path has a special case for: a kick, a plucked chord
 /// through an arpeggio with echoes, a stretched audio clip, a delay and a convolution reverb, and
@@ -154,6 +154,27 @@ fn automation_written_in_place_reads_as_a_copy_of_the_project_per_block_did() {
 }
 
 #[test]
+fn the_channel_of_an_earlier_tick_is_written_in_place() {
+    let (mut project, _) = busy();
+    let source = ClipSource::Audio { channel: project.channels[0].id };
+    let audio = loopcraft_project::AudioProps { reversed: true, ..Default::default() };
+    Arc::make_mut(&mut project).clips.push(Clip { track: 9, start: 0, len: PPQ, offset: 0, source, muted: false, group: 0, audio });
+    let mut then = realtime::Live::of(&project).unwrap().then.expect("a reversed clip under automation needs it");
+    let room = |then: &Project| then.channels.iter().map(|ch| ch.plugin.params.capacity()).sum::<usize>();
+    let before = room(&then);
+    for pos in [100.0, 600.0, 50.0] {
+        let mut copy = (*project).clone();
+        automation_before(&project, pos).for_each(|(target, value)| copy.apply_automation(target, value));
+        for at in 0..project.channels.len() {
+            realtime::channel_then(&mut then, &project, (&project.channels, &[], false), at, pos);
+            let set = |ch: &Channel| (ch.pitch, (0..ch.plugin.kind.params().len()).map(|i| ch.plugin.get(i)).collect::<Vec<_>>());
+            assert_eq!(set(&then.channels[at]), set(&copy.channels[at]), "channel {at} at {pos}");
+        }
+    }
+    assert_eq!(room(&then), before, "nothing was allocated to write it");
+}
+
+#[test]
 fn a_warm_renderer_allocates_nothing() {
     for block in [64, 256, 1024] {
         let mut r = looping();
@@ -179,6 +200,38 @@ fn a_warm_renderer_allocates_nothing() {
     r.render(&mut vec![0.0; 2 * 8192]);
     r.render(&mut vec![0.0; 2 * 8192]);
     assert_eq!(r.load.allocations, before + 1, "the scratch grew once");
+}
+
+#[test]
+fn trimmed_reversed_clips_under_automation_allocate_nothing() {
+    let (mut project, bank) = busy();
+    let p = Arc::make_mut(&mut project);
+    let channel = p.channels.last().unwrap().id;
+    let points = vec![AutoPoint::at(0, 0.4), AutoPoint::at(384, 0.6)];
+    p.automation.push(AutomationClip { target: Target::ChannelPitch { channel }, points, ..AutomationClip::default() });
+    let index = p.automation.len() - 1;
+    let curve = p.clips.last().unwrap().clone();
+    p.clips.push(Clip { track: 20, source: ClipSource::Automation { index }, ..curve });
+    let trimmed = loopcraft_project::AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead: 50.0, len: 200.0 }), ..Default::default() };
+    p.clips.extend((0..8).map(|i| Clip {
+        track: 21,
+        start: 60 + i * 80,
+        len: 60,
+        offset: 0,
+        source: ClipSource::Audio { channel },
+        muted: false,
+        group: 0,
+        audio: trimmed,
+    }));
+    for block in [64, 333, 1024] {
+        let mut r = Renderer::new(project.clone(), bank.clone(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        played(&mut r, block, 8 * SR as usize);
+        let warm = r.load.allocations;
+        played(&mut r, block, 8 * SR as usize);
+        assert_eq!(r.load.allocations, warm, "{block} frames a block");
+    }
 }
 
 #[test]

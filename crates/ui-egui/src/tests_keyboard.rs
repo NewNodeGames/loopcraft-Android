@@ -979,3 +979,24 @@ fn a_window_too_short_for_a_main_menu_still_reaches_its_last_entry() {
         assert!(!rig.has(&last), "{title} should close");
     }
 }
+
+/// LoopCraft puts none of its menus in the system's menu bar, so on macOS they are in the window as
+/// on every other system: each title shows, and a click and F10 open them.
+#[test]
+fn the_main_menus_are_in_the_window_on_macos() {
+    for size in [egui::vec2(1910.0, 983.0), egui::vec2(1024.0, 600.0)] {
+        let mut rig = Rig::sized(Session::default(), 1.0 / 60.0, size, 1.0, |app| app);
+        craft::ui::testing::windows::set_os(&rig.h.ctx, craft::host::target::Os::Mac);
+        rig.frames(4);
+        for (title, menu) in crate::menus::MENUS {
+            assert!(rig.has(menu), "{title} shows at {size:?}");
+        }
+        rig.click("menu.options");
+        rig.click("menu.options.stepEdit");
+        assert!(rig.app().session.record.step_edit, "a clicked row runs its command");
+        press(&mut rig, Modifiers::NONE, Key::F10);
+        assert_eq!(at(&rig), "menu.file");
+        press(&mut rig, Modifiers::NONE, Key::ArrowDown);
+        assert!(rig.has("menu.file.new"), "Down opens the menu the keyboard is on");
+    }
+}

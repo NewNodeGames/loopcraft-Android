@@ -79,6 +79,20 @@ fn deltas_and_lengths_past_every_range_are_held_not_overflowed() {
 }
 
 #[test]
+fn duplicating_notes_rounds_up_without_wrapping_back_to_the_first_step() {
+    let mut s = session();
+    let last = loopcraft_project::MAX_TICK;
+    // Both the start and length fit. Rounding the whole span to the next step would pass u32::MAX.
+    for (start, len) in [(0, 1), (last, last)] {
+        run(&mut s, "note.add", json!({"start": start, "key": 60, "len": len}));
+    }
+    run(&mut s, "note.duplicate", json!({}));
+    let notes = &s.project.patterns[s.pattern].notes[&s.project.channels[s.channel].id];
+    assert_eq!((notes[2].start, notes[3].start), (last, last));
+    sound(&s).unwrap();
+}
+
+#[test]
 fn mixer_track_renders_reject_non_object_arguments() {
     let mut s = session();
     let before = s.project.clone();

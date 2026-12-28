@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use loopcraft_audio::PlayMode;
 use loopcraft_audio::perform::{Lane, MAX_PASSES, Pass};
 pub use loopcraft_project::perform::{LaunchMode, Quantize};
-use loopcraft_project::{Clip, ClipSource, MAX_TICK, Project, Tick};
+use loopcraft_project::{AudioProps, Clip, ClipSource, MAX_TICK, Project, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -308,8 +308,9 @@ fn written(project: &Project, passes: impl Iterator<Item = Pass>, from: f64) -> 
         while start < pass.to && out.len() < MAX_TAKE {
             let (a, b) = (tick(start.max(from)), tick((start + len).min(pass.to)));
             if b > a {
-                let offset = clip.offset.saturating_add(a.saturating_sub(tick(start)));
-                out.push(Clip { track: pass.track, start: a, len: b - a, offset, muted: false, group: 0, ..clip.clone() });
+                let (offset, untrimmed) = clip.source_after(a.saturating_sub(tick(start)));
+                let audio = AudioProps { untrimmed, ..clip.audio };
+                out.push(Clip { track: pass.track, start: a, len: b - a, offset, muted: false, group: 0, audio, ..clip.clone() });
             }
             start += len;
         }

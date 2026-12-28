@@ -116,12 +116,22 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(taken) = s.project.patterns.get(with).cloned() else {
         return Err(if p.get("with").is_some() { missing("pattern", with) } else { Error::NotFound("no pattern after this one to merge with".into()) });
     };
-    // A set length holds what either played: the merged pattern is as long as the longer one.
-    let longest = s.project.pattern_len(into).max(s.project.pattern_len(with)).div_ceil(bar).min(MAX_PATTERN_BARS);
+    let longest = s.project.pattern_len(into).max(s.project.pattern_len(with));
     let project = s.edit();
     let pattern = project.patterns.get_mut(into).ok_or_else(|| missing("pattern", into))?;
     if pattern.bars > 0 || taken.bars > 0 {
-        pattern.bars = longest;
+        // Only an automatic length can play past the limit for a set length. It must still
+        // loop where the longer pattern did, even if the shorter one holds notes past there.
+        let bars = longest.div_ceil(bar);
+        pattern.bars = if bars <= MAX_PATTERN_BARS {
+            bars
+        } else {
+            let fixed_end = if pattern.bars > 0 { pattern.end() } else { taken.end() };
+            if fixed_end > longest {
+                return Err(Error::BadParam("notes in the fixed-length pattern would extend the loop past both patterns".into()));
+            }
+            0
+        };
     }
     let mut notes = 0;
     for (channel, taken) in taken.notes {
@@ -255,6 +265,31 @@ mod tests {
             assert!(s.execute("pattern.merge", &bad).is_err(), "{bad}");
         }
         assert!(std::sync::Arc::ptr_eq(&kept, &s.project));
+    }
+
+    #[test]
+    fn merging_with_a_fixed_length_keeps_the_longer_loop_in_either_order() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "pattern.length", json!({"pattern": 0, "bars": 1}));
+        let start = MAX_PATTERN_BARS * s.project.bar_ticks();
+        run(&mut s, "note.add", json!({"pattern": 1, "channel": 0, "start": start, "len": 1, "key": 60}));
+        let end = s.project.pattern_len(1);
+        assert!(end > start);
+        for (into, with) in [(0, 1), (1, 0)] {
+            run(&mut s, "pattern.merge", json!({"pattern": into, "with": with}));
+            assert_eq!(s.project.pattern_len(0), end);
+            assert_eq!(s.project.patterns[0].bars, 0);
+            run(&mut s, "edit.undo", json!({}));
+        }
+
+        // Following the notes would now play an extra bar that neither pattern played.
+        run(&mut s, "note.add", json!({"pattern": 0, "channel": 0, "start": end, "len": 1, "key": 62}));
+        let kept = s.project.clone();
+        for (into, with) in [(0, 1), (1, 0)] {
+            assert!(s.execute("pattern.merge", &json!({"pattern": into, "with": with})).is_err());
+            assert!(std::sync::Arc::ptr_eq(&kept, &s.project));
+        }
     }
 
     #[test]

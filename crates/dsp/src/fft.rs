@@ -34,9 +34,10 @@ impl Fft {
 
     /// Frequency to time, scaled so that it undoes [`Fft::forward`].
     pub fn inverse(&self, re: &mut [f32], im: &mut [f32]) {
-        let scale = 1.0 / self.size() as f32;
+        let n = self.size();
+        let scale = 1.0 / n as f32;
         if self.run(re, im, 1.0) {
-            for x in re.iter_mut().chain(im.iter_mut()).take(2 * self.size()) {
+            for x in re.iter_mut().take(n).chain(im.iter_mut().take(n)) {
                 *x *= scale;
             }
         }
@@ -101,6 +102,23 @@ mod tests {
             assert!(apart < 1e-3 * (size as f64).sqrt(), "{size} points: {apart}");
             fft.inverse(&mut a, &mut b);
             assert!(a.iter().zip(&re).chain(b.iter().zip(&im)).all(|(x, y)| (x - y).abs() < 1e-4), "{size} points come back");
+        }
+    }
+
+    #[test]
+    fn inverse_scales_only_the_transformed_prefix_of_each_buffer() {
+        let fft = Fft::new(4);
+        let mut re = [1., 2., 3., 4., 80., 90.];
+        let mut im = [5., 6., 7., 8., 60.];
+        let (original_re, original_im) = (re, im);
+        fft.forward(&mut re, &mut im);
+        fft.inverse(&mut re, &mut im);
+
+        let n = fft.size();
+        assert_eq!(&re[n..], &original_re[n..]);
+        assert_eq!(&im[n..], &original_im[n..]);
+        for (samples, original) in [(&re[..n], &original_re[..n]), (&im[..n], &original_im[..n])] {
+            assert!(samples.iter().zip(original).all(|(a, b)| (a - b).abs() < 1e-5));
         }
     }
 

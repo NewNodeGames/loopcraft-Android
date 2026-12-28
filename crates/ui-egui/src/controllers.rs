@@ -25,7 +25,7 @@ use loopcraft_engine::controllers::{Controllers, GlobalLink, Learn, Switches, li
 use loopcraft_engine::pianoroll::InputSource;
 use loopcraft_engine::prefs;
 use loopcraft_midi::sync::{Cue, Follower, Rate, SyncMessage};
-use loopcraft_project::{ClipSource, ControllerLink, Mapping, Project, ROOT_KEY};
+use loopcraft_project::{ControllerLink, Mapping, Project, ROOT_KEY};
 use serde_json::json;
 
 use crate::midi::MidiControl;
@@ -40,24 +40,8 @@ const KEYS: u8 = 24;
 /// The softest a key or pad plays, pressed at its very top; its foot plays full.
 const SOFTEST: f32 = 0.3;
 
-/// A note of what plays, in ticks of the transport.
-struct Span {
-    start: f64,
-    end: f64,
-    /// The MIDI channel: the channel's place in the rack, wrapped into the sixteen there are.
-    channel: u8,
-    key: u8,
-    vel: u8,
-}
-
 #[derive(Default)]
 pub(crate) struct State {
-    /// The transport as MIDI output last saw it: whether the song moved, and where it was.
-    transport: (bool, f64),
-    /// The notes of what plays, and the (project revision, song mode, pattern) they were read at.
-    notes: (Option<(u64, bool, usize)>, Vec<Span>),
-    /// Notes sent and not yet ended: MIDI channel, key, and the tick each ends at.
-    sounding: Vec<(u8, u8, f64)>,
     /// The key or pad the pointer holds on the touch controller.
     touch: Option<u8>,
     /// How many parameters waited for a controller last frame.
@@ -68,54 +52,19 @@ pub(crate) struct State {
     follower: Follower,
 }
 
-impl State {
-    /// End held notes on the connection that played them before the host replaces it.
-    pub(crate) fn release_output_notes(&mut self, host: &mut dyn crate::midi::MidiOutputHost) {
-        for (channel, key, _) in self.sounding.drain(..) {
-            host.send(&[0x80 | channel, key, 0]);
-        }
-    }
-}
-
-/// The notes `project` plays in song mode or as `pattern`: what is muted, and the slides that
-/// only bend other notes, are left out.
-fn spans(project: &Project, song: bool, pattern: usize) -> Vec<Span> {
-    let mut out = Vec::new();
-    // The notes of a pattern laid down at `at` that start inside `from..to`.
-    let mut lay = |pattern: usize, at: f64, (from, to): (f64, f64)| {
-        let Some(pattern) = project.patterns.get(pattern) else { return };
-        for (index, channel) in project.channels.iter().enumerate().filter(|(index, _)| project.channel_audible(*index)) {
-            for note in pattern.notes.get(&channel.id).into_iter().flatten().filter(|n| !n.muted && !n.slide) {
-                let start = at + f64::from(note.start);
-                if (from..to).contains(&start) {
-                    let vel = ((note.vel * 127.0).round() as u8).clamp(1, 127);
-                    out.push(Span { start, end: (start + f64::from(note.len)).min(to), channel: (index % 16) as u8, key: note.key.min(127), vel });
-                }
-            }
-        }
-    };
-    if song {
-        for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
-            if let ClipSource::Pattern { index } = clip.source {
-                lay(index, f64::from(clip.start) - f64::from(clip.offset), (f64::from(clip.start), f64::from(clip.end())));
-            }
-        }
-    } else {
-        lay(pattern, 0.0, (0.0, f64::from(project.pattern_len(pattern))));
-    }
-    out
-}
-
 impl LoopcraftApp {
-    /// Send queued changes before playback sends new notes, even when the window is hidden. A
-    /// change for a port other than the selected one goes there beside it, so the playback port
-    /// keeps its notes and sync.
+    /// Open the MIDI output port picked and send queued changes before playback sends new notes,
+    /// even when the window is hidden. A change for a port other than the selected one goes there
+    /// beside it, so the playback port keeps its notes and sync.
     pub(crate) fn send_program_changes(&mut self) {
-        if self.session.controllers.outbox.is_empty() {
+        let opened = self.settings.midi_output_in_place();
+        if opened && self.session.controllers.outbox.is_empty() {
             return;
         }
         let selected = self.session.prefs().midi_output_port;
-        crate::settings::apply_midi_output(self, &selected);
+        if !opened {
+            crate::settings::apply_midi_output(self, &selected);
+        }
         for (port, change) in std::mem::take(&mut self.session.controllers.outbox) {
             if port != selected {
                 if let Err(e) = self.settings.midi_send_to(&port, &change.messages()) {
@@ -129,74 +78,61 @@ impl LoopcraftApp {
         }
     }
 
-    /// With Options ▸ Enable MIDI output the notes that the playing
-    /// pattern or song starts and ends go to the output port, each channel on the MIDI channel of
-    /// its place in the rack. The output host is told where the transport is ([`Cue`]) and times
-    /// the sync on a clock of its own: with Enable MIDI master sync start, continue, stop, the
-    /// song position and the clock, 24 to the quarter note; with Send MIDI time code the time code.
-    ///
-    /// shortcut: the notes are read off the transport on the UI thread, so one leaves up to a
-    /// frame late (16 ms at 60 Hz). Swing is not applied, notes played live are not sent, and the
-    /// sync follows the project tempo and transport speed but ignores tempo clips. Have the renderer collect the events
-    /// into a bounded queue (it knows the sample each falls on) when a device needs better.
-    pub(crate) fn midi_output(&mut self) {
+    /// MIDI output, once a frame. With Options ▸ Enable MIDI output the notes the playing pattern
+    /// or song starts and ends, each channel on the MIDI channel of its place in the rack, and with
+    /// Enable MIDI master sync start, continue, stop, the song position and the clock (24 to the
+    /// quarter note) are the renderer's to send: it notes each at the frame it falls on
+    /// (`loopcraft_audio::midiout`), and the desktop app's audio callback hands them to its MIDI
+    /// output with the time that frame is heard (the app's `midi_out::timed`). Here the
+    /// renderer is told what is switched on, and what no audio callback took (no audio device, a
+    /// headless run) goes out now. The output host is told where the transport is ([`Cue`]) for
+    /// the time code, which it times on a clock of its own. `now` is the frame's time, in seconds.
+    pub(crate) fn midi_output(&mut self, now: f64) {
         let Switches { midi_output, midi_sync, midi_timecode, timecode_fps, .. } = self.session.controllers.switches;
         let (rolling, tick) = (self.rolling(), self.transport.tick);
-        let (was, last) = std::mem::replace(&mut self.controllers.transport, (rolling, tick));
-        let (settings, state, session) = (&mut self.settings, &mut self.controllers, &self.session);
+        let session = &self.session;
         let project = &session.project;
         // As the renderer loops: the loop region in song mode when one is set, else the whole pattern or song.
         let whole = if session.song_mode { project.song_len() } else { project.pattern_len(session.pattern) };
         let (start, end) = session.loop_range.filter(|(start, end)| session.song_mode && end > start).unwrap_or((0, whole));
-        let (start, end) = (f64::from(start), f64::from(end));
         let timecode = midi_timecode.then(|| Rate::of(timecode_fps));
+        let wrap = Some((f64::from(start), f64::from(end)));
         let bpm = f64::from(project.tempo) * if session.half_speed_active() { 0.5 } else { 1.0 };
-        settings.midi_cue(Cue { clock: midi_sync, timecode, rolling, tick, bpm, wrap: Some((start, end)) });
-        if !midi_output && state.sounding.is_empty() {
+        self.settings.midi_cue(Cue { clock: false, timecode, rolling, tick, bpm, wrap });
+        let patched = self.session.controllers.outbox.is_empty() && self.settings.midi_output_in_place();
+        self.session.with_renderer(|r| {
+            r.set_midi_out(midi_output, midi_sync);
+            // The patches the notes waited for went out before this ([`Self::send_program_changes`]),
+            // to the port picked, which is open.
+            if patched {
+                r.midi_patched();
+            }
+        });
+        self.send_unheard(now);
+    }
+
+    /// What the renderer noted for the MIDI output and no audio callback took goes to the open
+    /// port, once what the callbacks took before has gone: a note off or stop never passes the
+    /// note on or start it is for. (Sent under the hold of the renderer, as a callback hands its
+    /// own over: one that starts again meanwhile comes after. While callbacks run, nothing is sent here.)
+    fn send_unheard(&mut self, now: f64) {
+        if self.settings.midi_waiting() {
+            // Callbacks still count as seen meanwhile, so the wait after the last one is not started again.
+            self.session.with_renderer(|r| r.watch_midi_drains(now));
             return;
         }
-        let mut send = |message: &[u8]| settings.midi_send(message);
-        // What was played since the last frame, as `from..to` stretches in ticks: one, or two
-        // when the loop came round. None when nothing moves, or the playhead was moved by hand
-        // (further than a beat in a frame is taken for that).
-        let reach = f64::from(project.beat_ticks());
-        let from = if was { last } else { last.min(tick) };
-        // The renderer turns back at the first block that begins at or past the end, so the
-        // playhead may be seen a little beyond it.
-        let wrap = (tick < from && tick >= start && from < end + reach).then_some((start, end));
-        let from = if wrap.is_some() { from.min(end) } else { from };
-        let played = match wrap {
-            _ if !rolling => Vec::new(),
-            Some((start, end)) if end - from + tick - start <= reach => vec![(from, end), (start, tick)],
-            None if (0.0..=reach).contains(&(tick - from)) => vec![(from, tick.min(end))],
-            _ => Vec::new(),
-        };
-        if midi_output && !played.is_empty() {
-            let read_at = (session.revision, session.song_mode, session.pattern);
-            if state.notes.0 != Some(read_at) {
-                state.notes = (Some(read_at), spans(project, session.song_mode, session.pattern));
-            }
-        }
-        for (lap, &(from, to)) in played.iter().enumerate() {
-            if let (1, Some((start, end))) = (lap, wrap) {
-                // On the new lap, what still sounds ends a loop's length earlier.
-                state.sounding.iter_mut().for_each(|held| held.2 -= end - start);
-            }
-            for note in state.notes.1.iter().filter(|note| midi_output && (from..to).contains(&note.start)) {
-                send(&[0x90 | note.channel, note.key, note.vel]);
-                state.sounding.push((note.channel, note.key, note.end));
-            }
-        }
-        // Nothing is left hanging: a note ends when it is over, and all of them when the song
-        // stops, jumps, or the output is switched off.
-        let all = played.is_empty() || !midi_output;
-        state.sounding.retain(|&(channel, key, end)| {
-            let over = all || end <= tick;
-            if over {
-                send(&[0x80 | channel, key, 0]);
-            }
-            !over
-        });
+        let settings = &mut self.settings;
+        self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| settings.midi_send(o.message())));
+    }
+
+    /// Before another port opens: what the renderer holds for the open port goes there now
+    /// (`Renderer::leave_midi_port`: the sync pauses until [`crate::settings::apply_midi_output`]
+    /// lifts it, and the notes the port sounds end), but what waits for a patch queued for the
+    /// new port stays for it. What the output still holds for the old port, it sends or lets go
+    /// of as that closes ([`crate::midi::MidiOutputHost::open`]).
+    pub(crate) fn release_midi_notes(&mut self) {
+        let settings = &mut self.settings;
+        self.session.with_renderer(|r| r.leave_midi_port(|o| settings.midi_send(o.message())));
     }
 }
 
@@ -836,18 +772,8 @@ mod tests {
         });
         sent.1.borrow_mut().1 += frames as f64 / 48_000.0;
         app.transport = Transport { playing, tick };
-        app.midi_output();
-    }
-
-    #[test]
-    fn the_midi_output_leaves_out_a_muted_groups_tracks_as_a_muted_tracks() {
-        let mut s = Session::default();
-        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
-        s.execute("playlist.addClip", &json!({"track": 2, "start": 0})).unwrap();
-        s.execute("playlist.groupTracks", &json!({"from": 1, "to": 2})).unwrap();
-        assert!(!super::spans(&s.project, true, 0).is_empty());
-        s.execute("playlist.trackGroup", &json!({"group": 1, "muted": true})).unwrap();
-        assert!(super::spans(&s.project, true, 0).is_empty());
+        let now = sent.1.borrow().1;
+        app.midi_output(now);
     }
 
     #[test]
@@ -901,16 +827,18 @@ mod tests {
         assert_eq!(messages.iter().filter(|m| OFF.contains(&m[0])).map(|m| m[0]).collect::<Vec<_>>(), [0x80, 0x81, 0x82, 0x80]);
         assert_eq!(sent.take([START, CLOCK]), [1, 96 + 22], "a bar of clock, and on round the loop without a gap or a double");
 
-        // A muted channel sends nothing; stopping mid-note ends the note; Play from there continues,
-        // from the song position at the next sixteenth.
+        // A muted channel sends nothing; stopping mid-note ends the note; Play from there continues
+        // at the next sixteenth, with its song position (tick 96 is the 4th).
         run(&mut app, "transport.stop", json!({}));
         run(&mut app, "channel.set", json!({"channel": 0, "muted": true}));
         run(&mut app, "transport.seek", json!({"tick": 90}));
         advance(&mut app, &sent, 0);
-        assert_eq!(sent.0.borrow().last(), Some(&vec![0xF2, 4, 0]), "a seek is a song position");
+        // (Moved while stopped, the devices that follow are told there already.)
+        assert_eq!(sent.0.borrow().last(), Some(&vec![0xF2, 4, 0]));
         sent.take([]);
         run(&mut app, "transport.play", json!({}));
         advance(&mut app, &sent, 2400);
+        assert_eq!(sent.0.borrow()[..2], [vec![0xF2, 4, 0], vec![CONTINUE]]);
         assert_eq!(sent.take([CONTINUE, 0x91, 0x81]), [1, 1, 0]);
         run(&mut app, "transport.stop", json!({}));
         advance(&mut app, &sent, 0);
@@ -925,6 +853,58 @@ mod tests {
         assert_eq!(messages.iter().find(|m| m[0] == 0xF0).map(|m| m[5..9].to_vec()), Some(vec![0, 0, 0, 0]), "{messages:?}");
         assert_eq!(messages.iter().filter(|m| m[0] == 0xF1).count(), 5, "24 frames a second, 4 quarter frames each, for 50 ms");
         assert!(!messages.iter().any(|m| [START, CLOCK].contains(&m[0])));
+    }
+
+    #[test]
+    fn what_no_audio_callback_took_waits_for_what_the_output_still_holds() {
+        /// An output that holds messages for their time while the cell says so.
+        struct Holding(Sent, Rc<std::cell::Cell<bool>>);
+        impl MidiOutputHost for Holding {
+            fn ports(&self) -> Vec<String> {
+                self.0.ports()
+            }
+            fn open(&mut self, port: &str) -> Result<(), String> {
+                self.0.open(port)
+            }
+            fn send(&mut self, message: &[u8]) {
+                self.0.send(message);
+            }
+            fn send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
+                self.0.send_to(port, messages)
+            }
+            fn waiting(&self) -> bool {
+                self.1.get()
+            }
+            fn cue(&mut self, cue: Cue) {
+                self.0.cue(cue);
+            }
+        }
+        let (sent, holds) = (Sent::default(), Rc::new(std::cell::Cell::new(true)));
+        let mut app = LoopcraftApp::new(Session::default());
+        app.attach_midi_output(Box::new(Holding(sent.clone(), holds.clone())));
+        for (id, p) in [
+            ("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96})),
+            ("options.midiOutput", json!({"on": true})),
+            ("options.midiSync", json!({"on": true})),
+            ("transport.play", json!({})),
+        ] {
+            app.session.execute(id, &p).unwrap();
+        }
+        // The last audio callback handed the start and the note on over, and the output holds them.
+        app.session.with_renderer(|r| {
+            r.render(&mut [0.0; 512]);
+            r.drain_midi(|_| {});
+        });
+        app.session.execute("transport.stop", &json!({})).unwrap();
+        for now in 0..5 {
+            app.midi_output(f64::from(now));
+        }
+        assert!(sent.0.borrow().is_empty(), "the note off and stop went first: {:?}", sent.0.borrow());
+        // They have gone: the note off and the stop follow on the first frame after, since no
+        // callback has come for longer than the wait while the output held them.
+        holds.set(false);
+        app.midi_output(5.0);
+        assert_eq!(sent.0.borrow()[..2], [vec![0x80, 60, 0], vec![STOP]]);
     }
 
     #[test]
@@ -948,18 +928,31 @@ mod tests {
 
     type Delivery = (String, Vec<u8>);
 
-    /// MIDI outputs "A" and "B" that keep what each is sent. With the clock on, a clock tick falls
+    /// MIDI outputs "A" and "B" that keep what each is sent. With the time code on, a quarter frame falls
     /// due during every send and goes where the host's sync sends it: the open port.
     struct Ports {
         open: String,
         master: Master,
         now: f64,
         sent: Rc<RefCell<Vec<Delivery>>>,
+        /// An audio callback that runs while a port opens and while the ports are listed, sending
+        /// what it drains to the open port (nowhere while none is).
+        audio: Option<std::sync::Arc<std::sync::Mutex<loopcraft_audio::Renderer>>>,
     }
 
     impl Ports {
         fn new() -> Self {
-            Self { open: String::new(), master: Master::new(PPQ), now: 0.0, sent: Rc::default() }
+            Self { open: String::new(), master: Master::new(PPQ), now: 0.0, sent: Rc::default(), audio: None }
+        }
+
+        fn callback(&self) {
+            let Some(Ok(mut r)) = self.audio.as_ref().map(|a| a.lock()) else { return };
+            r.render(&mut [0.0; 48_000]);
+            r.drain_midi(|o| {
+                if !self.open.is_empty() {
+                    self.sent.borrow_mut().push((self.open.clone(), o.message().to_vec()));
+                }
+            });
         }
 
         fn advance_to_deadline(&mut self) {
@@ -972,10 +965,14 @@ mod tests {
 
     impl MidiOutputHost for Ports {
         fn ports(&self) -> Vec<String> {
+            self.callback();
             vec!["A".into(), "B".into()]
         }
 
         fn open(&mut self, port: &str) -> Result<(), String> {
+            // Closed while the new one connects.
+            self.open.clear();
+            self.callback();
             self.open = port.into();
             Ok(())
         }
@@ -1046,7 +1043,7 @@ midi.programChange {"program":21}"#;
     }
 
     #[test]
-    fn a_patch_sent_to_another_port_leaves_the_clock_on_the_playback_port() {
+    fn a_port_opened_while_the_song_plays_is_started_before_its_first_clock() {
         let ports = Ports::new();
         let sent = ports.sent.clone();
         let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
@@ -1055,12 +1052,136 @@ midi.programChange {"program":21}"#;
         });
         rig.run("options.set", json!({"midi_output_port": "A"}));
         rig.run("options.midiSync", json!({"on": true}));
+        let play = |rig: &mut crate::rig::Rig| {
+            rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+            rig.frames(1);
+        };
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        play(&mut rig);
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        play(&mut rig);
+        let sent = sent.borrow();
+        let on = |port: &str| sent.iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
+        let (a, b) = (on("A"), on("B"));
+        assert!(a.first() == Some(&0xFA) && a.contains(&0xF8) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
+        assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
+    }
+
+    #[test]
+    fn audio_callbacks_while_a_port_opens_send_it_no_clock_before_its_continue() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            let mut ports = ports;
+            ports.audio = Some(app.session.renderer.clone());
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiSync", json!({"on": true}));
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+        rig.frames(1);
+        // A second of audio plays while B connects (closed) and again while the ports are listed.
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+        // (No callback comes after it: the frames send what it rendered once they have waited.)
+        rig.frames(180);
+        let b: Vec<_> = sent.borrow().iter().filter(|(p, m)| p == "B" && m[0] >= 0xF0).map(|(_, m)| m[0]).collect();
+        assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
+        assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
+    }
+
+    #[test]
+    fn the_old_ports_stop_goes_to_it_even_when_no_callback_comes_while_the_new_one_opens() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiSync", json!({"on": true}));
+        let audio = rig.h.state_mut().session.renderer.clone();
+        // An audio callback whose messages go to `port`.
+        let callback = |port: &str| {
+            let mut r = audio.lock().unwrap();
+            r.render(&mut [0.0; 48_000]);
+            r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
+        };
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        callback("A");
+        // B opens just after a callback, and the next one comes once it is open.
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        callback("B");
+        let on = |port: &str| sent.borrow().iter().filter(|(p, m)| p == port && m[0] >= 0xF0).map(|(_, m)| m[0]).collect::<Vec<_>>();
+        let (a, b) = (on("A"), on("B"));
+        assert!(a.first() == Some(&0xFA) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
+        assert_eq!(b.get(..2), Some(&[0xF2, 0xFB][..]), "the position, then continue: {b:02X?}");
+        assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
+    }
+
+    #[test]
+    fn playback_started_with_a_new_port_picked_goes_to_that_port_after_its_patch() {
+        // Picking B with or without a patch for it, and callbacks short or past the quarter second
+        // a patch alone holds playback for.
+        for (patch, frames) in [(true, 512), (false, 512), (true, 7_000), (false, 7_000)] {
+            let ports = Ports::new();
+            let sent = ports.sent.clone();
+            let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+                app.attach_midi_output(Box::new(ports));
+                app
+            });
+            rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
+            rig.run("options.set", json!({"midi_output_port": "A"}));
+            rig.run("options.midiOutput", json!({"on": true}));
+            rig.run("options.midiSync", json!({"on": true}));
+            let audio = rig.h.state_mut().session.renderer.clone();
+            let callback = |port: &str| {
+                let mut r = audio.lock().unwrap();
+                r.render(&mut vec![0.0; 2 * frames]);
+                r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
+            };
+            sent.borrow_mut().clear();
+            // One script picks B (and patches it) and plays; callbacks render before the frontend opens B.
+            let patch = if patch { "midi.programChange {\"program\":19}\n" } else { "" };
+            let script = format!("options.set {{\"midi_output_port\":\"B\"}}\n{patch}transport.play {{}}");
+            rig.h.state_mut().session.execute("script.run", &json!({"text": script})).unwrap();
+            callback("A");
+            callback("A");
+            rig.frames(1);
+            callback("B");
+            let to = |port: &str| sent.borrow().iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
+            let (a, b) = (to("A"), to("B"));
+            assert!(a.is_empty(), "nothing of the new playback on the old port ({patch:?}, {frames}): {a:02X?}");
+            let first = b.iter().position(|&m| m == 0xFA || m == 0x90);
+            assert!(b.contains(&0xFA) && b.contains(&0x90), "the start and the first note on the new port ({patch:?}, {frames}): {b:02X?}");
+            if !patch.is_empty() {
+                let patched = b.iter().position(|&m| m == 0xC0);
+                assert!(patched.is_some() && patched < first, "the patch first ({frames}): {b:02X?}");
+            }
+            assert!(!b.contains(&0xFC) && !b.contains(&0x80), "neither stopped nor let go ({patch:?}, {frames}): {b:02X?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_sent_to_another_port_leaves_the_time_code_on_the_playback_port() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiTimecode", json!({"fps": 25}));
         rig.run("transport.play", json!({}));
-        assert!(sent.borrow().contains(&("A".into(), vec![START])));
+        assert!(sent.borrow().iter().any(|(port, m)| port == "A" && m[0] == 0xF0), "a full frame");
         sent.borrow_mut().clear();
         let script = "options.set {\"midi_output_port\":\"B\"}\nmidi.programChange {\"program\":19}\noptions.set {\"midi_output_port\":\"A\"}";
         rig.run("script.run", json!({"text": script}));
-        assert_eq!(*sent.borrow(), [("A".into(), vec![CLOCK]), ("B".into(), vec![0xC0, 19])]);
+        // (A quarter frame falls due as the patch is sent, and goes to the playback port.)
+        let sent: Vec<_> = sent.borrow().iter().map(|(port, m)| (port.clone(), m[0])).collect();
+        assert_eq!(sent, [("A".into(), 0xF1), ("B".into(), 0xC0)]);
     }
 
     #[test]

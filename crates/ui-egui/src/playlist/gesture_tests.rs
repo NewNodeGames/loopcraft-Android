@@ -2,7 +2,7 @@
 use super::*;
 use egui::{Modifiers, PointerButton, pos2, vec2};
 use loopcraft_engine::Session;
-use loopcraft_project::Section;
+use loopcraft_project::{Clip, Section, Untrimmed};
 const CLIP_TITLE: f32 = 15.;
 #[test]
 fn an_effect_dropped_on_a_linked_track_header_joins_its_mixer_track() {
@@ -421,6 +421,220 @@ fn a_reversed_clip_slides_its_sample_the_way_the_pointer_goes() {
     assert_eq!(rig.app().session.project.clips[0].offset, 0, "one undo restores the entire drag");
     rig.run("edit.redo", json!({}));
     assert_eq!(rig.app().session.project.clips[0].offset, 2080 - 768);
+}
+
+#[test]
+fn dragging_an_edge_of_a_reversed_clip_cuts_the_sound_at_that_edge() {
+    let mut session = Session::default();
+    session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 24_000]] });
+    let mut rig = crate::rig::Rig::with(session, 0.1);
+    let channel = rig.run("channel.add", json!({"kind": "sampler", "sample": "take.wav"}))["channel"].clone();
+    rig.run("playlist.addClip", json!({"audio": channel, "start": 0, "len": 384}));
+    rig.run("playlist.clipProps", json!({"clip": 0, "reversed": true}));
+    let shape = |rig: &crate::rig::Rig| rig.app().session.project.clips.iter().map(|c| (c.start, c.len, c.offset)).collect::<Vec<_>>();
+    let beat = vec2(96.0 * rig.app().playlist.px_per_tick(), 0.0);
+    // It plays its sample from the far end back, so the start gives up the end of it.
+    let start = rig.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
+    rig.drag(start, start + beat);
+    assert_eq!(shape(&rig), [(96, 288, 0)]);
+    rig.drag(start + beat, start);
+    assert_eq!(shape(&rig), [(0, 384, 0)], "the start takes it back");
+    rig.drag(start, start + beat);
+    // The end gives up its first beat.
+    let end = rig.rect("playlist.clip.0").right_bottom() + vec2(-2.0, -8.0);
+    rig.drag(end, end - beat);
+    assert_eq!(shape(&rig), [(96, 192, 96)]);
+}
+
+/// A rig with a clip `len` ticks long that plays a second of sound (208 ticks at 130 BPM) backwards.
+fn reversed_rig(len: u32) -> crate::rig::Rig {
+    let mut session = Session::default();
+    session.view.browser = false;
+    session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
+    let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": "take.wav"})).unwrap()["channel"].clone();
+    session.execute("playlist.addClip", &json!({"audio": channel, "start": 0, "len": len})).unwrap();
+    session.execute("playlist.clipProps", &json!({"clip": 0, "reversed": true})).unwrap();
+    crate::rig::Rig::with(session, 0.1)
+}
+
+/// Drags from `edge` some beats along and back, and lets go: in the frame the pointer returns in, or after it.
+fn drag_and_back(rig: &mut crate::rig::Rig, edge: Pos2, beats: f32, same_frame: bool) {
+    let whole = rig.app().session.project.clips[0].clone();
+    let inside = edge + vec2(beats * 96.0 * rig.app().playlist.px_per_tick(), 0.0);
+    let button = |pressed| egui::Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [egui::Event::PointerMoved(edge), button(true), egui::Event::PointerMoved(inside)] {
+        rig.h.event(event);
+        rig.frames(2);
+    }
+    assert_ne!(rig.app().session.project.clips[0], whole, "the drag trims it");
+    // (The harness would give each event it is handed a frame of its own.)
+    rig.h.input_mut().events.push(egui::Event::PointerMoved(edge));
+    if !same_frame {
+        rig.frames(2);
+    }
+    rig.h.input_mut().events.push(button(false));
+    rig.frames(2);
+    assert_eq!(rig.app().session.project.clips[0], whole, "let go in the same frame: {same_frame}");
+}
+
+#[test]
+fn dragging_the_start_of_a_reversed_clip_into_its_sound_leaves_its_end() {
+    for looped in [0.0, 1.0] {
+        let mut rig = reversed_rig(384);
+        let looping = loopcraft_project::sampler::LOOP;
+        rig.run("channel.param", json!({"channel": 4, "param": looping, "value": looped}));
+        let edge = rig.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
+        rig.drag(edge, edge + vec2(96.0 * rig.app().playlist.px_per_tick(), 0.0));
+        let clip = rig.app().session.project.clips[0].clone();
+        // The rest is still the part that begins a beat into its play.
+        assert_eq!((clip.start, clip.end(), clip.offset), (96, 384, 0));
+        assert_eq!(clip.audio.untrimmed, Some(Untrimmed { lead: 96.0, len: 384.0 }));
+    }
+}
+
+#[test]
+fn a_trimmed_reversed_clip_slips_over_what_was_cut_off() {
+    let mut rig = reversed_rig(208);
+    let looping = loopcraft_project::sampler::LOOP;
+    rig.run("channel.param", json!({"channel": 4, "param": looping, "value": 1.0}));
+    let edge = rig.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
+    rig.drag(edge, edge + vec2(96.0 * rig.app().playlist.px_per_tick(), 0.0));
+    assert!(rig.app().session.project.clips[0].audio.untrimmed.is_some());
+    let trimmed = rig.app().session.project.clips[0].clone();
+    // Out and back in one drag leaves it as it was.
+    let from = rig.rect("playlist.clip.0").center() + vec2(0.0, 8.0);
+    let modifiers = Modifiers { ctrl: true, command: true, alt: true, ..Modifiers::NONE };
+    let button = |pressed| egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed, modifiers };
+    let away = from + vec2(60.0 * rig.app().playlist.px_per_tick(), 0.0);
+    rig.h.event(egui::Event::ModifiersChanged(modifiers));
+    for event in [egui::Event::PointerMoved(from), button(true), egui::Event::PointerMoved(away)] {
+        rig.h.event(event);
+        rig.frames(2);
+    }
+    assert_ne!(rig.app().session.project.clips[0], trimmed, "the drag slides it");
+    for event in [egui::Event::PointerMoved(from), button(false), egui::Event::ModifiersChanged(Modifiers::NONE)] {
+        rig.h.event(event);
+        rig.frames(2);
+    }
+    assert_eq!(rig.app().session.project.clips[0], trimmed);
+    // To the right, more of what the trim cut off plays first.
+    rig.send("ui.drag", json!({"from": [from.x, from.y], "to": [away.x, away.y], "ctrl": true, "alt": true}));
+    let slid = &rig.app().session.project.clips[0];
+    let hidden = |clip: &loopcraft_project::Clip| clip.untrimmed().len - clip.untrimmed().lead + f64::from(clip.offset);
+    assert_eq!((slid.start, slid.len), (trimmed.start, trimmed.len));
+    assert!((hidden(slid) - hidden(&trimmed) - 60.0).abs() <= 1.0, "{slid:?}");
+}
+
+#[test]
+fn dragging_an_edge_out_and_back_restores_a_reversed_clip() {
+    for same_frame in [false, true] {
+        let mut longer_than_its_sample = reversed_rig(384);
+        let start = longer_than_its_sample.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
+        drag_and_back(&mut longer_than_its_sample, start, 1.0, same_frame);
+        // Its end lies between two grid lines.
+        let mut off_the_grid = reversed_rig(208);
+        let end = off_the_grid.rect("playlist.clip.0").right_bottom() + vec2(-2.0, -8.0);
+        drag_and_back(&mut off_the_grid, end, -1.0, same_frame);
+    }
+}
+
+/// Holds an edge or the body of the reversed clip `rig` has, moves by each of `steps` (ticks from the press), with
+/// `command` run after the first, and lets go.
+fn drag_with(rig: &mut crate::rig::Rig, from: Pos2, mods: &Value, steps: &[f32], command: Option<(&str, Value)>) -> Clip {
+    let ppt = rig.app().playlist.px_per_tick();
+    let at = |ticks: f32| {
+        let mut params = mods.clone();
+        (params["x"], params["y"]) = (json!(from.x + ticks * ppt), json!(from.y));
+        params
+    };
+    rig.send("ui.pointer_down", at(0.0));
+    rig.send("ui.move", at(steps[0]));
+    if let Some((command, params)) = command {
+        rig.run(command, params);
+    }
+    for &ticks in &steps[1..] {
+        rig.send("ui.move", at(ticks));
+    }
+    rig.send("ui.pointer_up", at(steps[steps.len() - 1]));
+    rig.app().session.project.clips[0].clone()
+}
+
+/// A reversed clip of 208 ticks with its first 60 trimmed off, and no snap.
+fn trimmed_reversed_rig() -> crate::rig::Rig {
+    let mut rig = reversed_rig(208);
+    rig.run("playlist.snap", json!({"snap": "none"}));
+    let edge = start_edge(&rig);
+    rig.drag(edge, edge + vec2(60.0 * rig.app().playlist.px_per_tick(), 0.0));
+    rig
+}
+
+fn start_edge(rig: &crate::rig::Rig) -> Pos2 {
+    rig.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0)
+}
+
+fn end_edge(rig: &crate::rig::Rig) -> Pos2 {
+    rig.rect("playlist.clip.0").right_bottom() + vec2(-2.0, -8.0)
+}
+
+/// Another command moves the reversed clip while its edge or its sound is dragged: the move stays, and so does the drag.
+#[test]
+fn a_reversed_clip_keeps_a_move_made_while_it_is_dragged() {
+    // Where the press is, the modifiers of a trim or a slip, and how far each move goes.
+    type Hold = (fn(&crate::rig::Rig) -> Pos2, Value, [f32; 2]);
+    let holds: [Hold; 3] = [
+        (start_edge, json!({}), [20.0, 40.0]),
+        (end_edge, json!({}), [-20.0, -40.0]),
+        (|rig| rig.rect("playlist.clip.0").center() + vec2(0.0, 8.0), json!({"ctrl": true, "alt": true}), [20.0, 40.0]),
+    ];
+    for (n, (press, mods, steps)) in holds.into_iter().enumerate() {
+        let dragged = |command| {
+            let mut rig = trimmed_reversed_rig();
+            let from = press(&rig);
+            drag_with(&mut rig, from, &mods, &steps, command)
+        };
+        let alone = dragged(None);
+        let moved = dragged(Some(("playlist.moveClips", json!({"clips": [0], "dstart": 384, "dtrack": 2}))));
+        assert_eq!((moved.start, moved.track), (alone.start + 384, alone.track + 2), "hold {n}");
+        assert_eq!((moved.len, moved.offset, moved.audio), (alone.len, alone.offset, alone.audio), "hold {n}");
+    }
+}
+
+#[test]
+fn a_reversed_clip_keeps_a_length_set_while_its_edge_is_held_past_its_limit() {
+    let mut rig = trimmed_reversed_rig();
+    let whole = rig.app().session.project.clips[0].clone();
+    // The clip shows its sample to the end: its right edge has nowhere to go.
+    let from = end_edge(&rig);
+    let untouched = drag_with(&mut rig, from, &json!({}), &[150.0, 200.0], None);
+    let set = drag_with(&mut rig, from, &json!({}), &[200.0, 200.0], Some(("playlist.setClip", json!({"clip": 0, "len": 100}))));
+    assert_eq!(untouched, whole);
+    assert_eq!(set.len, 100);
+}
+
+#[test]
+fn a_reversed_clip_dragged_out_and_back_is_whole_again_after_a_change_of_its_gain() {
+    let mut rig = trimmed_reversed_rig();
+    // Room on its left for the pointer to go further than the edge.
+    rig.run("playlist.moveClips", json!({"clips": [0], "dstart": 384}));
+    let mut whole = rig.app().session.project.clips[0].clone();
+    whole.audio.gain = -6.0;
+    let from = start_edge(&rig);
+    // Past the 60 ticks it hides, and back.
+    let back = drag_with(&mut rig, from, &json!({}), &[-90.0, 0.0], Some(("playlist.clipProps", json!({"clip": 0, "gain": -6.0}))));
+    assert_eq!(back, whole);
+}
+
+#[test]
+fn a_clip_turned_round_while_its_edge_is_dragged_moves_it_no_further() {
+    for reversed in [true, false] {
+        let mut rig = trimmed_reversed_rig();
+        rig.run("playlist.clipProps", json!({"clip": 0, "reversed": reversed}));
+        let (from, before) = (start_edge(&rig), rig.app().session.project.clips[0].clone());
+        let turn = Some(("playlist.clipProps", json!({"clip": 0, "reversed": !reversed})));
+        let after = drag_with(&mut rig, from, &json!({}), &[30.0, 50.0], turn);
+        assert!(after.start.abs_diff(before.start + 50) <= 1, "{reversed}: {before:?} {after:?}");
+        assert_eq!(after.end(), before.end());
+    }
 }
 
 #[test]

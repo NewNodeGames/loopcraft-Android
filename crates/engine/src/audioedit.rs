@@ -20,7 +20,7 @@ use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
-    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, Clip, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, Untrimmed, drum_pads, sampler, slicer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ pub const COMMANDS: &[Command] = &[
         "Audio clip properties",
         "",
         "",
-        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
+        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), fade_out_past? (ticks past the clip's end the fade out reaches silence; 0 with a new fade_out; given, fade_out may begin before the clip), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
         clip_props,
     ),
 ];
@@ -622,6 +622,10 @@ fn step_of(s: &mut Session, p: &Value, (i, pad): (usize, usize), buf: &Arc<Audio
     let made = match op {
         "copy" | "cut" => {
             let (from, to) = picked()?;
+            // Work::push refuses an empty sample. Keep the last copy if the cut cannot go ahead.
+            if op == "cut" && (from, to) == (0, frames) {
+                return Err(Error::BadParam("that would leave no audio at all".into()));
+            }
             s.editing.clipboard = Some(Arc::new(edit::cut(buf, from, to)));
             if op == "copy" {
                 return Ok(Err(json!({"copied": to - from})));
@@ -1175,6 +1179,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = if reset { Some(1.0) } else { num(p, "stretch") };
     let keep = flag(p, "keep_length")?;
     let keep = if reset { Some(audio.stretch != 1.0 && audio.keep_length) } else { keep };
+    let reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
     if factor.is_some() || fit.is_some() {
         // Measure the source span once per gesture. At a stretch of one, an octave
         // up can run through twice the sample in the same number of ticks.
@@ -1219,6 +1224,9 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
+        // (An earlier step of this drag may have turned it around: that is done again below.)
+        audio.reversed = before.reversed;
+        audio.untrimmed = before.untrimmed.map(|whole| Untrimmed { lead: whole.lead * ratio, len: whole.len * ratio }.clamped());
         audio.fade_out_past = by(before.fade_out_past);
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
         if anchor_end {
@@ -1226,18 +1234,23 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
             start = end - len;
         }
     }
-    // A fade out asked for ends at the clip's end.
-    if tick(p, "fade_out").is_some() {
-        audio.fade_out_past = 0;
-    }
+    // A fade out asked for ends at the clip's end, unless it is asked to end past it.
+    let ends = tick(p, "fade_out").map(|_| 0);
+    audio.fade_out_past = tick(p, "fade_out_past").or(ends).unwrap_or(audio.fade_out_past);
+    // Asked where it ends, it may begin before the clip, as a part cut inside its fade keeps it.
+    let out = if tick(p, "fade_out_past").is_some() { MAX_TICK } else { len.saturating_add(audio.fade_out_past).min(MAX_TICK) };
     // (A fade that is not asked about stays: the part of a clip cut inside its fade keeps one longer than itself.)
-    for (key, fade) in [("fade_in", &mut audio.fade_in), ("fade_out", &mut audio.fade_out)] {
-        *fade = tick(p, key).map_or(*fade, |ticks| ticks.min(len));
+    for (key, fade, most) in [("fade_in", &mut audio.fade_in, len), ("fade_out", &mut audio.fade_out, out)] {
+        *fade = tick(p, key).map_or(*fade, |ticks| ticks.min(most));
     }
     for (key, shape) in [("curve_in", &mut audio.curve_in), ("curve_out", &mut audio.curve_out)] {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
-    audio.reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
+    if reversed != audio.reversed {
+        // Played forwards, a trimmed clip starts with what it played last.
+        offset = s.own_offset(&Clip { start, len, offset, audio, ..clip.clone() });
+        (audio.reversed, audio.untrimmed) = (reversed, None);
+    }
     audio.keep_length = keep.unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
     if (audio, start, len, offset) != (clip.audio, clip.start, clip.len, clip.offset)
@@ -1510,6 +1523,36 @@ mod tests {
         s.execute("playlist.clipProps", &json!({"clip": 0, "len": 96, "transpose": 0, "keep_length": false})).unwrap();
         assert_eq!(s.project.clips[0].len, 96);
         assert!(s.execute("playlist.clipProps", &json!({"clip": 0, "len": 96, "transpose": 12, "keep_length": false})).is_err());
+    }
+
+    #[test]
+    fn a_drag_that_stretches_and_turns_a_clip_around_ends_as_one_edit_does() {
+        for (from, to) in [(true, false), (false, true), (true, true)] {
+            let (mut s, _, i) = session("stretch-turn");
+            s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 32_000]] });
+            s.execute("playlist.addClip", &json!({"audio": i, "track": 0, "start": 96, "len": 48})).unwrap();
+            let clip = s.edit().clips.last_mut().unwrap();
+            (clip.offset, clip.audio.reversed) = (4, from);
+            clip.audio.untrimmed = from.then_some(Untrimmed { lead: 10.0, len: 96.0 });
+            let before = s.project.clone();
+            s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 3, "reversed": to})).unwrap();
+            let once = s.project.clips[0].clone();
+            assert_eq!(once.audio.untrimmed.is_some(), from && to, "{from} to {to}");
+            assert_eq!(once.offset > 12, from && !to, "{from} to {to}: {once:?}");
+            let drags = [
+                [json!({"stretch": 2, "reversed": to}), json!({"stretch": 3, "reversed": to})],
+                [json!({"reversed": to}), json!({"stretch": 3})],
+                [json!({"stretch": 2, "reversed": !to}), json!({"stretch": 3, "reversed": to})],
+            ];
+            for (n, steps) in drags.into_iter().enumerate() {
+                s.project = before.clone();
+                for mut step in steps {
+                    (step["clip"], step["drag"]) = (json!(0), json!(format!("edge {n}")));
+                    s.execute("playlist.clipProps", &step).unwrap();
+                }
+                assert_eq!(s.project.clips[0], once, "{from} to {to}, drag {n}");
+            }
+        }
     }
 
     #[test]

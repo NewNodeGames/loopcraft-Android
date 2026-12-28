@@ -112,6 +112,15 @@ pub struct Change {
     pub value: f32,
 }
 
+/// Why a loaded copy's state was not kept ([`Hosts::store_or_name`]): the project has the one it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unkept {
+    /// It is more than a project keeps ([`loopcraft_project::hosted::MAX_STATE`]).
+    TooLarge,
+    /// The plugin failed to give it ([`Plugin::failed`]).
+    Failed,
+}
+
 /// One loaded copy of an installed plugin, as the render plays it.
 pub trait Plugin: Send {
     /// One block. An instrument plays `notes` into `l` and `r`, which come in as silence; an
@@ -127,6 +136,16 @@ pub trait Plugin: Send {
     /// Its state as the plugin saves it, to be kept with the project; `None` when it would not give one.
     fn save(&mut self) -> Option<Vec<u8>> {
         None
+    }
+    /// Whether it last gave no state because that is more than a project keeps
+    /// ([`loopcraft_project::hosted::MAX_STATE`]).
+    fn too_large(&self) -> bool {
+        false
+    }
+    /// Whether it last gave no state because the plugin's own state call failed (not because it
+    /// has none to give).
+    fn failed(&self) -> bool {
+        false
     }
     /// What reads its state as [`Plugin::save`] does without holding the copy's lock: a plugin's
     /// own state call waits for the main thread, which takes the lock to save the project, so a
@@ -390,20 +409,47 @@ impl Hosts {
     }
 
     /// Writes each loaded copy's state into the entry of `project` it plays, for the project to
-    /// keep (before it is saved, or rendered offline by fresh copies). Answers how many changed.
+    /// keep (before it is saved, or rendered offline by fresh copies). Answers how many changed. A
+    /// copy of another plugin the entry's uid named before (still playing until the new one loads)
+    /// leaves the entry as it is.
     pub fn store(&self, project: &mut Project) -> usize {
-        let mut changed = 0;
+        self.store_or_name(project).0
+    }
+
+    /// [`Hosts::store`], which also answers the uids of the copies whose state it could not keep,
+    /// and why ([`Unkept`]): their entries stay as they are.
+    pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
+        let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
-            let Some((_, shared)) = self.live.get(&entry.uid) else { continue };
-            let Some(state) = lock(shared).save() else { continue };
-            let before = std::mem::take(&mut entry.state);
-            if entry.set_state(&state) {
-                changed += usize::from(entry.state != before);
-            } else {
-                entry.state = before;
+            match self.keep(entry) {
+                Ok(kept) => changed += usize::from(kept),
+                Err(why) => too_large.push((entry.uid, why)),
             }
         }
-        changed
+        (changed, too_large)
+    }
+
+    /// Writes the state of the loaded copy that plays `entry` into it; whether that changed it. Or
+    /// why it could not ([`Unkept`]): the entry keeps the one it held.
+    pub fn keep(&self, entry: &mut Entry) -> Result<bool, Unkept> {
+        let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { return Ok(false) };
+        let mut plugin = lock(shared);
+        let Some(state) = plugin.save() else {
+            return if plugin.too_large() {
+                Err(Unkept::TooLarge)
+            } else if plugin.failed() {
+                Err(Unkept::Failed)
+            } else {
+                Ok(false)
+            };
+        };
+        drop(plugin);
+        let before = std::mem::take(&mut entry.state);
+        if entry.set_state(&state) {
+            return Ok(entry.state != before);
+        }
+        entry.state = before;
+        Err(Unkept::TooLarge)
     }
 }
 

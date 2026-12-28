@@ -71,6 +71,9 @@ fn is_copy(file: &str) -> bool {
     number.is_some_and(|n| n.is_empty() || n.strip_prefix('-').is_some_and(|n| n.parse::<u32>().is_ok()))
 }
 
+/// Reads a recovery copy, whole or not at all: one of a newer LoopCraft that this one can read only
+/// in part is not offered. Its session would go on to write over it, or remove it, and it may be
+/// the only copy with everything in it: it stays for the newer one.
 fn read(path: &Path) -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path).ok()?).ok()
 }
@@ -146,14 +149,15 @@ impl Session {
             None => self.copy.insert(claim(&dir).map_err(io)?).clone(),
         };
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        crate::hosting::store_states(self);
+        // (Save says which plugin's state is too large to keep: a copy made on a timer does not.)
+        let _ = crate::hosting::store_states(self);
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
         if let Some(project) = &self.path
-            && let Err(e) = crate::workspace::keep_backup(project, None, |part| std::fs::write(part, &json))
+            && let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json))
         {
             // Any revision but this one: the next interval tries again, and a save still clears the copy.
             self.autosaved = Some(self.revision.wrapping_sub(1));
@@ -212,6 +216,26 @@ mod tests {
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");
+        // A copy a newer LoopCraft left, with an instrument this one does not know, is left for that
+        // one: neither offered nor discarded, and an older copy that can be read whole is offered.
+        let mut newer = serde_json::to_value(Project::default()).unwrap();
+        newer["version"] = json!(loopcraft_project::VERSION + 1);
+        newer["channels"][0]["plugin"]["kind"] = json!("future-synth");
+        newer["tempo"] = json!(95.0);
+        std::fs::write(dir.join("autosave.loopproj"), serde_json::to_vec(&newer).unwrap()).unwrap();
+        assert!(Project::from_json(&std::fs::read(dir.join("autosave.loopproj")).unwrap()).is_ok(), "File, Open reads it in part");
+        let mut s = Session::default();
+        assert!(s.offer_recovery().is_none() && s.execute("file.recover", &json!({})).is_err(), "the copy of a newer version is not offered");
+        s.execute("file.discardRecovery", &json!({})).unwrap();
+        let older = Project { tempo: 97.0, ..Project::default() };
+        let second = dir.join("autosave-2.loopproj");
+        std::fs::write(&second, serde_json::to_vec(&older).unwrap()).unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&second).unwrap().set_modified(hour_ago).unwrap();
+        assert_eq!(s.offer_recovery().map(|(project, _)| project.tempo), Some(97.0), "the older copy that reads whole is offered");
+        s.execute("file.discardRecovery", &json!({})).unwrap();
+        assert!(!second.exists());
+        assert_eq!(std::fs::read(dir.join("autosave.loopproj")).unwrap(), serde_json::to_vec(&newer).unwrap(), "the newer one's copy is untouched");
         std::fs::remove_file(dir.join("autosave.loopproj")).unwrap();
         std::fs::remove_file(saved.with_extension("loopproj")).unwrap();
     }

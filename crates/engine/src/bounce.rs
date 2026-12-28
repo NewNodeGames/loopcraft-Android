@@ -87,7 +87,14 @@ pub const COMMANDS: &[Command] = &[
         render_tracks,
     ),
     cmd("options.projectInfo", "Project info", "", "", "author?, genre?, comments?", project_info),
-    cmd("file.saveAsTemplate", "Save as template…", "File/Save as template…", "", "name", save_template),
+    cmd(
+        "file.saveAsTemplate",
+        "Save as template…",
+        "File/Save as template…",
+        "",
+        "name, replace? (true replaces a template of yours with that name; without it that name is refused)",
+        save_template,
+    ),
     cmd("file.exportData", "Project data files…", "File/Export/Project data files…", "", "path (folder the project's samples are copied into)", export_data),
     cmd("tools.purgeAudioClips", "Purge unused audio clips", "Tools/Purge unused audio clips", "", "", purge_audio),
     cmd("help.diagnostics", "Diagnostics", "Help/Diagnostics", "", "", diagnostics),
@@ -596,22 +603,27 @@ fn templates_dir() -> Option<PathBuf> {
     Some(autosave::data_dir()?.join("templates"))
 }
 
-/// The names of the user's templates.
+/// The names of the user's templates (none where their folder cannot be read).
 pub fn templates() -> Vec<String> {
-    let mut names: Vec<String> = templates_dir()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION))
-                .then(|| path.file_stem().and_then(|n| n.to_str()).map(str::to_string))
-                .flatten()
-        })
-        .collect();
+    listed_templates().unwrap_or_default()
+}
+
+/// [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
+fn listed_templates() -> std::io::Result<Vec<String>> {
+    let Some(dir) = templates_dir() else { return Ok(Vec::new()) };
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION) {
+            names.extend(path.file_stem().and_then(|n| n.to_str()).map(str::to_string));
+        }
+    }
     names.sort_by_key(|n| n.to_lowercase());
-    names
+    Ok(names)
 }
 
 /// The user template whose file is named exactly `stem` (one of [`templates`]), unlike
@@ -619,26 +631,181 @@ pub fn templates() -> Vec<String> {
 pub fn own_template(stem: &str) -> Option<Project> {
     // Only a name the folder lists: no other path is read.
     let listed = templates().into_iter().find(|name| name == stem)?;
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
 }
 
-/// A user template by name, if there is one.
+/// A user template by name, if there is one: the file the file system opens for the name
+/// ([`opened_in`]). A listed one that is only alike in case or accent form is not opened, so a
+/// name a starter has (`Mixing`) opens the starter beside a template of the user's `mixing` on a
+/// folder that tells them apart; saving under it still asks ([`template_taken`]).
 pub fn template(name: &str) -> Option<Project> {
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
+    let dir = templates_dir()?;
+    let file = opened_in(&Disk(dir.clone()), name)?;
+    Project::from_json(&crate::read_file(dir.join(file)).ok()?).ok()
+}
+
+/// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
+/// composed form, so an accent a folder spells decomposed (HFS+) stays a letter.
+fn template_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    safe_name(&name.nfc().collect::<String>())
+}
+
+/// The user's template that saving under `name` would replace, as its file
+/// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
+/// say), and only where there is none a listed one that differs in case or accent form.
+pub fn template_taken(name: &str) -> Option<String> {
+    template_file_taken(name).map(|file| stem(&file))
+}
+
+/// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
+/// itself, which `Mixing.loopproj` is not.
+pub fn template_file_taken(name: &str) -> Option<String> {
+    taken_among(&templates(), name)
+}
+
+/// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
+/// replace, extension and all.
+fn taken_among(own: &[String], typed: &str) -> Option<String> {
+    taken_in(&Disk(templates_dir()?), own, typed)
+}
+
+/// [`taken_among`] in `folder`. The order a name is looked for in, so a name that selected a file
+/// before still selects it:
+/// 1. the entry spelled exactly as typed (where saving could have made that name: the same as
+///    [`template_name`] once composed), so `Å` and `Å`, or a composed and a decomposed `Café`,
+///    each find their own;
+/// 2. the file the file system opens for the name earlier versions saved it as ([`safe_name`] of
+///    the name as typed: `Cafe_` for a decomposed `Café`);
+/// 3. the file it opens for the name saving makes now ([`template_name`]);
+/// 4. only where there is none, a listed template that is the same once accents are composed (in
+///    the case typed first) or case is folded. Opening a template stops before this one.
+fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
+    let name = template_name(typed);
+    let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
+    opened_in(folder, typed).or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
+}
+
+/// The template file the file system itself opens in `folder` for the name `typed`, as the folder
+/// spells it: [`taken_in`] without the listed ones that are only alike.
+fn opened_in(folder: &impl Folder, typed: &str) -> Option<String> {
+    let file = |stem: &str| format!("{stem}.{PROJECT_EXTENSION}");
+    let exact = (composed(typed) == template_name(typed)).then(|| file(typed)).filter(|exact| folder.opens(exact).as_ref() == Some(exact));
+    exact.or_else(|| [safe_name(typed), template_name(typed)].iter().find_map(|stem| folder.opens(&file(stem))))
+}
+
+/// What the template lookup asks of a folder, so a test can stand in for a file system this
+/// machine does not have.
+trait Folder {
+    /// The entry the file system opens for `file`, as the folder spells it, if there is one.
+    fn opens(&self, file: &str) -> Option<String>;
+}
+
+/// The folder on disk.
+struct Disk(PathBuf);
+
+impl Folder for Disk {
+    fn opens(&self, file: &str) -> Option<String> {
+        let path = self.0.join(file);
+        // The entry itself: a link that leads nowhere still holds the name.
+        std::fs::symlink_metadata(&path).ok()?;
+        // A folder that cannot be listed: the path itself.
+        let Ok(entries) = std::fs::read_dir(&self.0) else { return Some(file.to_string()) };
+        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.join(own))));
+        Some(entry.cloned().unwrap_or_else(|| file.to_string()))
+    }
+}
+
+/// Whether `entry` is the directory entry `path` names: the same entry, not one a link leads to
+/// (a link `Mixing` to a `Backup` is not `Backup`).
+#[cfg(unix)]
+fn is_entry(path: &Path, entry: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    id(path).is_some_and(|named| id(entry) == Some(named))
+}
+
+/// Whether `entry` is the directory entry `path` names, compared by name as NTFS does (ignoring
+/// case only), never through a link to where it leads.
+#[cfg(not(unix))]
+fn is_entry(path: &Path, entry: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).zip(entry.file_name().and_then(|n| n.to_str())).is_some_and(|(a, b)| same_ignoring_case(a, b))
+}
+
+/// Whether `a` and `b` are one name to a folder that ignores case as NTFS does: letter for letter
+/// in capitals, accent forms kept apart.
+#[cfg(any(not(unix), test))]
+fn same_ignoring_case(a: &str, b: &str) -> bool {
+    let upper = |c: char| {
+        let mut up = c.to_uppercase();
+        match (up.next(), up.next()) {
+            (Some(one), None) => one,
+            _ => c,
+        }
+    };
+    a.chars().map(upper).eq(b.chars().map(upper))
+}
+
+/// `name` with its accents composed (NFC).
+fn composed(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect()
+}
+
+/// `name` as a folder that ignores case and normalises Unicode compares it (HFS+ keeps `é` as
+/// `e` and a combining accent).
+fn folded(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase().nfc().collect()
+}
+
+/// `file` without its extension.
+fn stem(file: &str) -> String {
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_string()
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = safe_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
+    let typed = text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?;
+    let name = template_name(typed);
+    let replace = flag(p, "replace")?.unwrap_or(false);
+    let own = match listed_templates() {
+        // Not known which names are in use: only what may be replaced is written.
+        Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
+        own => own.unwrap_or_default(),
+    };
+    let taken = taken_among(&own, typed);
+    // The one replaced keeps its file, and its spelling (its extension's too).
+    let replaced = taken.is_some();
+    let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
+    let name = stem(&file_name);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
-    let file = dir.join(format!("{name}.{PROJECT_EXTENSION}"));
+    let file = dir.join(&file_name);
+    // Never written through, replacing or not: a link (live or leading nowhere) would put the
+    // template somewhere else.
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::BadParam(format!("the template '{name}' is a link ({}): it was not saved; remove the link or choose another name", file.display())));
+    }
+    let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
+    if replaced && !replace {
+        return Err(refused(&name));
+    }
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
     std::fs::create_dir_all(&dir).map_err(io)?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
-    s.with_renderer(|r| r.hosts()).store(&mut project);
-    std::fs::write(&file, serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?).map_err(io)?;
-    Ok(json!({"template": name}))
+    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
+    // Atomic: a failed save never truncates the template that was there.
+    let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
+    if replace {
+        craft_atomic::atomic_write(&file, &bytes).map_err(io)?;
+    } else {
+        // Not asked to replace: it never writes over a file, not even one that came just now.
+        craft_atomic::write_new(&file, &bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { io(e) })?;
+    }
+    let warnings = crate::hosting::too_large_warnings(&project, &too_large, "template");
+    Ok(crate::with_warnings(json!({"template": name, "replaced": replaced}), warnings))
 }
 
 #[cfg(test)]
@@ -1097,6 +1264,370 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `Mixing.LOOPPROJ` is not listed, but is the file `Mixing.loopproj` names where case is
+    /// ignored: it is refused there, and left alone where it is another file.
+    #[test]
+    fn a_template_file_with_its_extension_in_capitals_is_not_written_over() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let capitals = dir.join(format!("Capitals.{}", PROJECT_EXTENSION.to_uppercase()));
+        std::fs::write(&capitals, b"mine").unwrap();
+        let same_file = dir.join(format!("Capitals.{PROJECT_EXTENSION}")).exists();
+        let saved = s.execute("file.saveAsTemplate", &json!({"name": "Capitals"}));
+        assert_eq!(saved.is_err(), same_file, "{saved:?}");
+        assert_eq!(std::fs::read(&capitals).unwrap(), b"mine");
+        if same_file {
+            // Replaced under another spelling, it is named, written and kept as the folder spells it.
+            assert_eq!(template_taken("capitals").as_deref(), Some("Capitals"));
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": "capitals", "replace": true})).unwrap();
+            assert_eq!((replaced["template"].as_str(), replaced["replaced"].as_bool()), (Some("Capitals"), Some(true)));
+            assert_ne!(std::fs::read(&capitals).unwrap(), b"mine");
+            let spelled: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|f| f.to_string_lossy().to_lowercase().starts_with("capitals."))
+                .collect();
+            assert_eq!(spelled, [capitals.file_name().unwrap()]);
+        }
+        for name in templates().into_iter().filter(|name| name == "Capitals") {
+            std::fs::remove_file(dir.join(format!("{name}.{PROJECT_EXTENSION}"))).unwrap();
+        }
+        let _ = std::fs::remove_file(&capitals);
+    }
+
+    /// A stand-in for a file system this machine may not have: its entries, and which of them it
+    /// opens for a name.
+    struct StandIn(Vec<String>, fn(&str) -> String);
+
+    impl Folder for StandIn {
+        fn opens(&self, file: &str) -> Option<String> {
+            self.0.iter().find(|own| (self.1)(own) == (self.1)(file)).cloned()
+        }
+    }
+
+    /// The entry the file system opens for the name wins over a listed template that is only the
+    /// same once normalised; only where it opens none is the listing searched.
+    #[test]
+    fn the_file_the_file_system_opens_for_the_name_is_the_template_taken() {
+        let ext = PROJECT_EXTENSION;
+        let upper = ext.to_uppercase();
+        // NTFS ignores case but keeps normalisation forms apart.
+        let ntfs = |name: &str| name.to_uppercase();
+        let folder = StandIn(vec![format!("Caf\u{e9}.{upper}"), format!("Cafe\u{301}.{ext}"), format!("Mixing.{upper}")], ntfs);
+        let listed = ["Cafe\u{301}".to_string()];
+        let taken = |typed| taken_in(&folder, &listed, typed);
+        assert_eq!(taken("Caf\u{e9}"), Some(format!("Caf\u{e9}.{upper}")));
+        assert_eq!(taken("mixing"), Some(format!("Mixing.{upper}")));
+        assert_eq!(taken("mastering"), None);
+        // HFS+ ignores case and normalisation, and keeps accents decomposed.
+        let folder = StandIn(vec![format!("Cafe\u{301}.{upper}")], folded);
+        assert_eq!(taken_in(&folder, &[], "caf\u{e9}"), Some(format!("Cafe\u{301}.{upper}")));
+        // Opened nowhere (a folder that tells them apart): the listed one the same once composed.
+        let folder = StandIn(vec![format!("Cafe\u{301}.{ext}")], |name| name.to_string());
+        assert_eq!(taken_in(&folder, &listed, "caf\u{e9}"), Some(format!("Cafe\u{301}.{ext}")));
+        // Both accent forms and `Cafe_` in such a folder: each spelling is its own file.
+        let spellings = ["Cafe\u{301}", "Caf\u{e9}", "Cafe_"];
+        let folder = StandIn(spellings.iter().map(|own| format!("{own}.{ext}")).collect(), |name| name.to_string());
+        let listed = spellings.map(str::to_string);
+        assert_eq!(spellings.map(|typed| taken_in(&folder, &listed, typed)), spellings.map(|own| Some(format!("{own}.{ext}"))));
+        // Only `Cafe_`, as earlier versions saved a decomposed `Café`: that name still finds it.
+        let folder = StandIn(vec![format!("Cafe_.{ext}")], |name| name.to_string());
+        assert_eq!(taken_in(&folder, &["Cafe_".to_string()], "Cafe\u{301}"), Some(format!("Cafe_.{ext}")));
+        assert_eq!(stem(&format!("my.song.{ext}")), "my.song");
+    }
+
+    /// On a real folder, the entry opened for a name is found as the folder spells it.
+    #[test]
+    fn the_file_opened_for_a_name_is_found_in_a_real_folder() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-opened-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mixing, cafe) = (format!("Mixing.{PROJECT_EXTENSION}"), format!("Cafe\u{301}.{PROJECT_EXTENSION}"));
+        for file in [&mixing, &cafe] {
+            std::fs::write(dir.join(file), b"mine").unwrap();
+        }
+        let folder = Disk(dir.clone());
+        let found = [&mixing, &cafe, &format!("Mastering.{PROJECT_EXTENSION}")].map(|file| folder.opens(file));
+        // Where the folder ignores case or normalisation, another spelling opens the same entry.
+        let other = [format!("mixing.{PROJECT_EXTENSION}"), format!("Caf\u{e9}.{PROJECT_EXTENSION}")].map(|file| folder.opens(&file));
+        let alike = [dir.join(format!("mixing.{PROJECT_EXTENSION}")).exists(), dir.join(format!("Caf\u{e9}.{PROJECT_EXTENSION}")).exists()];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [Some(mixing.clone()), Some(cafe.clone()), None]);
+        assert_eq!(other, [alike[0].then_some(mixing), alike[1].then_some(cafe)]);
+    }
+
+    /// A template that is a link (`Mixing` to a `Backup` in the same folder) is its own entry, not
+    /// the one it leads to, so replacing it never writes over `Backup`; NTFS compares names by case
+    /// only.
+    #[test]
+    fn a_template_that_is_a_link_is_its_own_entry_not_the_one_it_leads_to() {
+        assert!(same_ignoring_case(&format!("Mixing.{PROJECT_EXTENSION}"), &format!("mixing.{}", PROJECT_EXTENSION.to_uppercase())));
+        assert!(!same_ignoring_case("Backup", "mixing") && !same_ignoring_case("Caf\u{e9}", "Cafe\u{301}"));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopcraft-linked-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mixing, backup) = (dir.join(format!("Mixing.{PROJECT_EXTENSION}")), dir.join(format!("Backup.{PROJECT_EXTENSION}")));
+            std::fs::write(&backup, b"backup").unwrap();
+            std::os::unix::fs::symlink(&backup, &mixing).unwrap();
+            let found = (is_entry(&mixing, &backup), is_entry(&mixing, &mixing));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(found, (false, true));
+        }
+    }
+
+    /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates, and so are
+    /// a decomposed `Café` and a composed one: each name opens and replaces its own, and leaves the
+    /// other alone.
+    #[test]
+    fn a_template_spelled_exactly_as_typed_is_the_one_opened_and_replaced() {
+        for names in [["\u{212b}", "\u{c5}"], ["Cafe\u{301}", "Caf\u{e9}"]] {
+            spelled_exactly_as_typed(names);
+        }
+    }
+
+    fn spelled_exactly_as_typed(names: [&str; 2]) {
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = names.map(|name| dir.join(format!("{name}.{PROJECT_EXTENSION}")));
+        let mut s = Session::default();
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let tempo = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        // A folder that normalises Unicode (HFS+, APFS) holds one file for both.
+        let apart = tempo(&files[0]) == Some(90.0);
+        let mut heard = Vec::new();
+        for (name, other) in names.iter().zip(files.iter().rev()) {
+            let before = std::fs::read(other).unwrap();
+            s.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
+            let opened = s.project.tempo;
+            s.execute("transport.tempo", &json!({"bpm": opened + 1.0})).unwrap();
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok();
+            heard.push((opened, replaced, template_taken(name), std::fs::read(other).unwrap() == before));
+        }
+        let after = files.each_ref().map(tempo);
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        if !apart {
+            return;
+        }
+        let expected = |name: &str, bpm: f32| (bpm, Some(json!(name)), Some(name.to_string()), true);
+        assert_eq!(heard, [expected(names[0], 90.0), expected(names[1], 140.0)]);
+        assert_eq!(after, [Some(91.0), Some(141.0)]);
+    }
+
+    /// A template the folder spells with a decomposed accent is found again by that spelling (the
+    /// name the Replace question shows) and replaced in its own file, however the accent is typed.
+    #[test]
+    fn a_template_spelled_with_a_decomposed_accent_is_replaced_in_its_own_file() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (decomposed, composed) = ("Cre\u{300}me", "cr\u{e8}me");
+        let file = dir.join(format!("{decomposed}.{PROJECT_EXTENSION}"));
+        std::fs::write(&file, b"mine").unwrap();
+        let shown = template_taken(composed);
+        let again = template_taken(decomposed);
+        let mut saved = Vec::new();
+        for (name, bpm) in [(decomposed, 100), (composed, 110)] {
+            s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+            saved.push(s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok());
+            saved.push(std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| json!(p.tempo)));
+        }
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("cr")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
+        assert_eq!((shown.as_deref(), again.as_deref()), (Some(decomposed), Some(decomposed)));
+        assert_eq!(saved, [json!(decomposed), json!(100.0), json!(decomposed), json!(110.0)].map(Some));
+        assert_eq!(spelled, [file], "no other file is made");
+    }
+
+    /// A template earlier versions saved for a decomposed `Café` as `Cafe_` is opened by that name,
+    /// refused without `replace`, and replaced in its own file with it.
+    #[test]
+    fn a_template_saved_by_an_earlier_version_is_found_by_the_name_it_was_saved_as() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let typed = "Sore\u{301}e";
+        let file = dir.join(format!("Sore_e.{PROJECT_EXTENSION}"));
+        let old = serde_json::to_vec(&Project { tempo: 93.0, ..Project::default() }).unwrap();
+        std::fs::write(&file, &old).unwrap();
+        let opened = s.execute("file.newFromTemplate", &json!({"template": typed})).map(|_| s.project.tempo);
+        s.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": typed}));
+        let kept = std::fs::read(&file).unwrap();
+        let replaced = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true}));
+        let after = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("sor")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
+        assert_eq!(opened.ok(), Some(93.0));
+        assert!(matches!(refused, Err(Error::BadParam(_))), "{refused:?}");
+        assert_eq!(kept, old);
+        assert_eq!(replaced.map(|r| (r["template"].clone(), r["replaced"].clone())).ok(), Some((json!("Sore_e"), json!(true))));
+        assert_eq!((after, spelled), (Some(120.0), vec![file]), "no other file is made");
+    }
+
+    /// Earlier versions saved a composed `Rosé` as `Rosé` and a decomposed one as `Rose_`: with
+    /// both files there, each spelling still opens and replaces the file it chose then.
+    #[test]
+    fn each_spelling_keeps_the_template_an_earlier_version_saved_it_as() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Ros\u{e9}", "Rose_"].map(|stem| dir.join(format!("{stem}.{PROJECT_EXTENSION}")));
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let mut heard = Vec::new();
+        for (typed, other) in ["Ros\u{e9}", "Rose\u{301}"].iter().zip(files.iter().rev()) {
+            let before = std::fs::read(other).unwrap();
+            let opened = s.execute("file.newFromTemplate", &json!({"template": typed})).map(|_| s.project.tempo).ok();
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true})).map(|r| r["template"].clone()).ok();
+            heard.push((opened, replaced, std::fs::read(other).unwrap() == before));
+        }
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        assert_eq!(heard, [(Some(90.0), Some(json!("Ros\u{e9}")), true), (Some(140.0), Some(json!("Rose_")), true)]);
+    }
+
+    /// A template entry that is a link, to a file or to nowhere, is never saved through: the save
+    /// is refused and names it, and neither where it leads nor the link changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_that_is_a_link_is_never_saved_through() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |stem: &str| dir.join(format!("{stem}.{PROJECT_EXTENSION}"));
+        let (live, target, dangling, nowhere) = (file("Linked"), file("Linked target"), file("Dangling"), file("Dangling target"));
+        std::fs::write(&target, b"kept").unwrap();
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+        let mut refused = Vec::new();
+        for name in ["Linked", "Dangling"] {
+            for replace in [false, true] {
+                refused.push(s.execute("file.saveAsTemplate", &json!({"name": name, "replace": replace})).err().map(|e| e.to_string()));
+            }
+        }
+        let after = (std::fs::read(&target).ok(), nowhere.exists(), live.is_symlink(), dangling.is_symlink());
+        for f in [&live, &target, &dangling, &nowhere] {
+            let _ = std::fs::remove_file(f);
+        }
+        for (r, name) in refused.iter().zip(["Linked", "Linked", "Dangling", "Dangling"]) {
+            assert!(r.as_ref().is_some_and(|m| m.contains(&format!("'{name}' is a link"))), "{r:?}");
+        }
+        assert_eq!(after, (Some(b"kept".to_vec()), false, true, true));
+    }
+
+    /// A folder that tells case apart but keeps accents decomposed (HFSX) can hold `Café` and
+    /// `café` as two templates: each, typed with a composed accent, replaces its own file only.
+    #[test]
+    fn a_decomposed_template_in_the_case_typed_is_the_one_replaced() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Bise\u{301}", "bise\u{301}"].map(|name| dir.join(format!("{name}.{PROJECT_EXTENSION}")));
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let tempo = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        // A folder that ignores case holds one file for both.
+        let apart = tempo(&files[0]) == Some(90.0);
+        let mut heard = Vec::new();
+        for (typed, (mine, other)) in ["Bis\u{e9}", "bis\u{e9}"].iter().zip(files.iter().zip(files.iter().rev())) {
+            let before = std::fs::read(other).unwrap();
+            s.execute("transport.tempo", &json!({"bpm": 100})).unwrap();
+            let saved = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true})).is_ok();
+            heard.push((saved, tempo(mine), std::fs::read(other).unwrap() == before));
+        }
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        if apart {
+            assert_eq!(heard, [(true, Some(100.0), true), (true, Some(100.0), true)]);
+        }
+    }
+
+    /// A file the folder's listing does not show is not written over either.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_file_that_is_not_listed_is_refused_unless_replace_is_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("Unlisted.{PROJECT_EXTENSION}"));
+        std::fs::write(&file, b"mine").unwrap();
+        // The folder can be written to but not listed.
+        let mode = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let (listed, taken) = (templates(), template_taken("Unlisted"));
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
+        // One spelled otherwise is another file here, but the same template.
+        let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
+        let kept = std::fs::read(&file).unwrap();
+        let replaced = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted", "replace": true}));
+        std::fs::set_permissions(&dir, mode).unwrap();
+        // The entries spelled either way: one where case is ignored or not, unless one was made.
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == format!("unlisted.{PROJECT_EXTENSION}")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
+        if !listed.is_empty() {
+            return; // Run as root: the folder lists all the same.
+        }
+        assert_eq!(taken.as_deref(), Some("Unlisted"));
+        for refused in [refused, other] {
+            assert!(matches!(&refused, Err(Error::Io(why)) if why.contains("cannot tell")), "{refused:?}");
+        }
+        assert_eq!(spelled, std::slice::from_ref(&file), "nothing is written beside it");
+        assert_eq!(kept, b"mine");
+        assert_eq!(replaced.unwrap()["replaced"], true);
+    }
+
+    #[test]
+    fn a_template_name_in_use_is_refused_unless_replace_is_given() {
+        let mut s = Session::default();
+        s.execute("transport.tempo", &json!({"bpm": 87})).unwrap();
+        assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "Jam"})).unwrap()["replaced"], false);
+        let file = templates_dir().unwrap().join(format!("Jam.{PROJECT_EXTENSION}"));
+        let before = std::fs::read(&file).unwrap();
+        s.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+        // The same file name, however it is typed, is refused, and the old file stays as it was.
+        for name in ["Jam", "jam", " JAM "] {
+            for p in [json!({"name": name}), json!({"name": name, "replace": false})] {
+                assert!(matches!(s.execute("file.saveAsTemplate", &p), Err(Error::BadParam(_))), "{p}");
+            }
+        }
+        assert_eq!((std::fs::read(&file).unwrap(), templates()), (before, vec!["Jam".to_string()]));
+        // Asked to, it replaces: still one template, now with the project as it is.
+        assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "jam", "replace": true})).unwrap()["replaced"], true);
+        assert_eq!((templates(), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
+    }
+
     #[test]
     fn templates_and_project_info() {
         let mut s = Session::default();
@@ -1129,10 +1660,37 @@ mod tests {
             );
             std::fs::remove_file(templates_dir().unwrap().join(format!("{own}.{PROJECT_EXTENSION}"))).unwrap();
         }
+        // A template of the user's spelled `mixing`: `mixing` opens it, `Mixing` the starter as
+        // before where the folder tells the two apart, and saving `Mixing` still asks.
+        s.execute("file.saveAsTemplate", &json!({"name": "mixing"})).unwrap();
+        let apart = !templates_dir().unwrap().join(format!("Mixing.{PROJECT_EXTENSION}")).exists();
+        let opened = ["mixing", "Mixing"].map(|name| {
+            let mut fresh = Session::default();
+            fresh.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
+            fresh.project.tempo == 87.0
+        });
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": "Mixing"})).is_err();
+        std::fs::remove_file(templates_dir().unwrap().join(format!("mixing.{PROJECT_EXTENSION}"))).unwrap();
+        assert_eq!((opened, refused), ([true, !apart], true), "the user's mixing, then the starter where the folder tells them apart");
         let mut fresh = Session::default();
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "Mixing", "own": true})).is_err(), "a starter is not one of yours");
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "no such template", "own": true})).is_err());
         assert_eq!(fresh.project, Session::default().project, "and a refusal leaves the project as it was");
+
+        // One from a newer version says what was left out of it, by its name or as one's own; another says nothing.
+        let file = templates_dir().unwrap().join(format!("{name}.{PROJECT_EXTENSION}"));
+        for newer in [false, true] {
+            if newer {
+                let mut doc = serde_json::to_value(Project::default()).unwrap();
+                doc["version"] = json!(loopcraft_project::VERSION + 1);
+                doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+                std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+            for own in [false, true] {
+                let out = Session::default().execute("file.newFromTemplate", &json!({"template": name, "own": own})).unwrap();
+                assert_eq!((out.is_null(), out["warnings"].to_string().contains("newer LoopCraft")), (!newer, newer), "own: {own}, {out}");
+            }
+        }
 
         // `own` takes a file's own name, as file.templates lists it, not the name cleaned as saving
         // cleans it: two files that clean to the same name each open as themselves.

@@ -63,6 +63,11 @@ selector's list in the toolbar: click the pattern name, then right-click a patte
 | Split by channel | Makes one new pattern for each channel that has notes. The original and the playlist stay as they are |
 | Delete | Removes the pattern and its playlist clips. A project always keeps one pattern |
 
+When you merge a fixed-length pattern with an **Auto** pattern, the longer loop wins.
+If the **Auto** loop is longer than 64 bars, hidden notes in the fixed-length pattern
+that extend past that loop prevent the merge. For example, a one-bar pattern merges
+with a 65-bar loop, but a hidden note in bar 66 leaves both patterns unchanged.
+
 The Patterns menu also has:
 
 - **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>): selects the first pattern without notes,

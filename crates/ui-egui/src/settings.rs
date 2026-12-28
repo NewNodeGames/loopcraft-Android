@@ -209,6 +209,17 @@ impl State {
         }
     }
 
+    /// Whether the MIDI output still holds messages for their time.
+    pub fn midi_waiting(&self) -> bool {
+        self.midi_out.as_ref().is_some_and(|host| host.waiting())
+    }
+
+    /// Whether the MIDI output port the preferences pick is the one in place ([`apply_midi_output`]),
+    /// or there is no output host.
+    pub fn midi_output_in_place(&self) -> bool {
+        self.midi_out.is_none() || self.midi_out_applied.as_deref().is_some_and(prefs::midi_output_port_is)
+    }
+
     /// Sends messages to another MIDI output port, leaving the open one as it is.
     pub fn midi_send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
         self.midi_out.as_mut().map_or(Ok(()), |host| host.send_to(port, messages))
@@ -232,16 +243,19 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
     if app.settings.midi_out_applied.as_deref() == Some(port) {
         return;
     }
-    let Some(midi) = app.settings.midi_out.as_mut() else { return };
-    app.controllers.release_output_notes(midi.as_mut());
-    app.session.controllers.available_output = match midi.open(port) {
-        Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
-        Err(e) => {
-            app.status = format!("MIDI output: {e}");
-            None
-        }
-    };
-    app.settings.midi_out_applied = Some(port.to_owned());
+    // No audio callback starts the sync or sends its clock until the new port is in place and listed.
+    app.release_midi_notes();
+    if let Some(midi) = app.settings.midi_out.as_mut() {
+        app.session.controllers.available_output = match midi.open(port) {
+            Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
+            Err(e) => {
+                app.status = format!("MIDI output: {e}");
+                None
+            }
+        };
+        app.settings.midi_out_applied = Some(port.to_owned());
+    }
+    app.session.with_renderer(|r| r.pause_midi_sync(false));
 }
 
 /// Tone expiry, then once per prefs revision the autosave interval, the MIDI in and out opening

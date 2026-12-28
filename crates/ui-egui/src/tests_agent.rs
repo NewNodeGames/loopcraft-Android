@@ -811,6 +811,187 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards File ▸ Save as template… asking before it replaces a template of the user's, as Save
+/// preset… does: a name that makes the same file (whatever its case) asks first, Cancel keeps the
+/// old one and Replace writes the new.
+#[test]
+fn a_template_name_in_use_is_asked_about_before_it_is_replaced() {
+    use loopcraft_engine::bounce;
+    let mut rig = rig(bare());
+    let tempo = |name: &str| bounce::template_taken(name).and_then(|own| bounce::own_template(&own)).map(|project| project.tempo);
+    let save = |rig: &mut Rig, name: &str| {
+        choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        assert!(rig.has("prompt.text"), "the name is asked for");
+        rig.text(name);
+        rig.key("Enter");
+    };
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    save(&mut rig, "Jam");
+    assert_eq!((bounce::templates(), rig.has("confirm.replace")), (vec!["Jam".to_string()], false), "{}", rig.app().status);
+
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    save(&mut rig, "jam");
+    assert!(rig.has("confirm.replace") && rig.has("confirm.cancel"));
+    rig.key("Escape");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(87.0)), "Cancel kept the first");
+    save(&mut rig, "jam");
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(120.0)), "{}", rig.app().status);
+}
+
+/// Guards the Replace template? question naming the template it replaces and replacing only that
+/// one, with the project that was open when it asked.
+#[test]
+fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_asked_with() {
+    use loopcraft_engine::bounce;
+    let dir = sandbox("template-shown");
+    let mut rig = rig(bare());
+    let tempo = |name: &str| bounce::own_template(name).map(|project| project.tempo);
+    let ask = |rig: &mut Rig, name: &str| {
+        choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        rig.text(name);
+        rig.key("Enter");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    };
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "A_B"}));
+    // A name that makes the same file is asked about by the name of the template it replaces.
+    ask(&mut rig, "A/B");
+    assert!(
+        egui_kittest::kittest::Queryable::query_by_label_contains(&*rig.h, "a template called \"A_B\"").is_some(),
+        "the question names the template it replaces"
+    );
+    rig.key("Escape");
+
+    // The project changed while it asked: Replace saves nothing.
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    ask(&mut rig, "a_b");
+    rig.run("transport.tempo", json!({"bpm": 140}));
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates(), tempo("A_B")), (vec!["A_B".to_string()], Some(87.0)), "{}", rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+
+    // Replace replaces the template it named, though one spelled as typed came while it asked
+    // (where the folder tells case apart).
+    ask(&mut rig, "a_b");
+    let (named, other) = (
+        dir.join("templates").join(format!("A_B.{}", loopcraft_engine::PROJECT_EXTENSION)),
+        dir.join("templates").join(format!("a_b.{}", loopcraft_engine::PROJECT_EXTENSION)),
+    );
+    // Only where it is another file: where case is ignored the two names are one file.
+    if !other.exists() {
+        std::fs::copy(&named, &other).unwrap();
+    }
+    rig.click("confirm.replace");
+    assert_eq!(tempo("A_B"), Some(140.0), "{}", rig.app().status);
+    if bounce::templates().len() == 2 {
+        assert_eq!(tempo("a_b"), Some(87.0), "the other one is left alone");
+        std::fs::remove_file(&other).unwrap();
+    }
+
+    // The template it named went while it asked, and one spelled otherwise is there: that one
+    // is not the one asked about, and is left alone.
+    rig.run("transport.tempo", json!({"bpm": 160}));
+    ask(&mut rig, "a_b");
+    std::fs::rename(&named, &other).unwrap();
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates(), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+
+    // The only one went while it asked: Replace makes no new one.
+    ask(&mut rig, "a_b");
+    std::fs::remove_file(&other).unwrap();
+    rig.click("confirm.replace");
+    assert!(bounce::templates().is_empty(), "{:?}: {}", bounce::templates(), rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Guards Replace carrying the template's own spelling through: a name the folder spells with a
+/// decomposed accent (HFS+) is asked about and replaced in that file, though typed composed.
+#[test]
+fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() {
+    use loopcraft_engine::bounce;
+    let dir = sandbox("template-accent");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    let decomposed = "Cafe\u{301}";
+    let file = templates.join(format!("{decomposed}.{}", loopcraft_engine::PROJECT_EXTENSION));
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "first"}));
+    std::fs::rename(templates.join(format!("first.{}", loopcraft_engine::PROJECT_EXTENSION)), &file).unwrap();
+    // `Cafe_`, what the decomposed name becomes once cleaned as it is typed, is another template.
+    let cleaned = templates.join(format!("Cafe_.{}", loopcraft_engine::PROJECT_EXTENSION));
+    std::fs::write(&cleaned, b"mine").unwrap();
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+    rig.text("caf\u{e9}");
+    rig.key("Enter");
+    assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    rig.click("confirm.replace");
+    let tempo = bounce::own_template(decomposed).map(|project| project.tempo);
+    let mut expected = vec![decomposed.to_string(), "Cafe_".to_string()];
+    expected.sort_by_key(|n| n.to_lowercase());
+    assert_eq!((bounce::templates(), tempo), (expected, Some(120.0)), "{}", rig.app().status);
+    assert_eq!(std::fs::read(&cleaned).unwrap(), b"mine");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Guards a template an earlier version saved for a decomposed `Café` as `Cafe_` being asked about,
+/// and replaced in its own file, when the same name is typed again.
+#[test]
+fn replace_asks_about_a_template_an_earlier_version_saved_under_the_cleaned_name() {
+    use loopcraft_engine::{PROJECT_EXTENSION, bounce};
+    let dir = sandbox("template-legacy");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "Cafe_"}));
+    let file = templates.join(format!("Cafe_.{PROJECT_EXTENSION}"));
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+    rig.text("Cafe\u{301}");
+    rig.key("Enter");
+    assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    rig.click("confirm.replace");
+    let tempo = bounce::own_template("Cafe_").map(|project| project.tempo);
+    assert_eq!((bounce::templates(), tempo), (vec!["Cafe_".to_string()], Some(120.0)), "{}", rig.app().status);
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Guards Replace being bound to the file it asked about, extension and all: where case is ignored
+/// (NTFS, APFS), `Mixing.LOOPPROJ` going and another project coming at `Mixing.loopproj` while it
+/// asks is not that file, and is left alone.
+#[test]
+fn replace_leaves_alone_a_file_that_came_under_another_extension_case_while_it_asked() {
+    use loopcraft_engine::{PROJECT_EXTENSION, bounce};
+    let dir = sandbox("template-extension");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    let (upper, lower) = (templates.join(format!("Mixing.{}", PROJECT_EXTENSION.to_uppercase())), templates.join(format!("Mixing.{PROJECT_EXTENSION}")));
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "Mixing"}));
+    std::fs::rename(&lower, &upper).unwrap();
+    // Only where the two spellings are one file: elsewhere `Mixing.LOOPPROJ` is no template.
+    if lower.exists() {
+        rig.run("transport.tempo", json!({"bpm": 120}));
+        choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        rig.text("mixing");
+        rig.key("Enter");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        std::fs::remove_file(&upper).unwrap();
+        let arrived = serde_json::to_vec(&loopcraft_project::Project { tempo: 140.0, ..Default::default() }).unwrap();
+        std::fs::write(&lower, &arrived).unwrap();
+        rig.click("confirm.replace");
+        assert_eq!(std::fs::read(&lower).unwrap(), arrived, "{}", rig.app().status);
+        assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+        assert_eq!(bounce::templates(), vec!["Mixing".to_string()]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The names a screen reader reads for the controls keyed `key`.
 fn names(rig: &Rig, key: &str) -> Vec<String> {
     let tree = rig.tree();
@@ -954,6 +1135,59 @@ fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first(
     rig.click("settings.general.metronomeSound.2");
     assert_eq!(rig.app().session.with_renderer(|r| r.click_sound), loopcraft_audio::ClickSound::Cowbell);
     rig.run("options.reset", json!({}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Save in the question about unsaved work does not go on to close the project when it warns (a
+/// plugin whose settings are too large to keep), after the pick of a path or with one: the warning
+/// is read first. New chosen again goes on.
+#[test]
+fn a_save_that_warns_keeps_the_project_open_for_its_warning_to_be_read() {
+    crate::pickers::tests::load_knobs();
+    crate::pickers::tests::installed();
+    let dir = sandbox("save-warns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = rig(bare());
+    // An installed plugin, once its copy has loaded (by another thread): its state is too large to keep.
+    let add = |rig: &mut Rig| {
+        let uid = rig.run("plugin.addInstalled", json!({"plugin": 0}))["uid"].as_u64().unwrap();
+        let loaded = (0..500).any(|_| {
+            rig.frames(1);
+            let loaded = rig.app().session.with_renderer(|r| r.hosts().get(uid).is_some());
+            if !loaded {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            loaded
+        });
+        assert!(loaded, "the plugin loads");
+    };
+    let new = |rig: &mut Rig| {
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+    };
+    let open = |rig: &Rig| rig.app().session.project.hosted().next().is_some();
+    let warned = |rig: &Rig| rig.app().status.starts_with("Keys: its settings are too large to keep");
+
+    // Never saved: Save asks where, saves there, and stops.
+    add(&mut rig);
+    new(&mut rig);
+    assert!(rig.has("confirm.save"));
+    rig.files().queue(Picked::Saved { path: dir.join("song.loopproj"), file_type: None });
+    rig.click("confirm.save");
+    rig.frames(5);
+    assert!(open(&rig) && warned(&rig) && !rig.app().session.dirty, "{}", rig.app().status);
+    // Chosen again, New goes on: nothing is unsaved.
+    new(&mut rig);
+    assert!(!open(&rig) && !rig.has("confirm.save"), "{}", rig.app().status);
+
+    // Saved before: Save writes it in place, and stops.
+    add(&mut rig);
+    rig.run("file.save", json!({"path": dir.join("again.loopproj").to_str().unwrap()}));
+    rig.run("transport.tempo", json!({"bpm": 77}));
+    new(&mut rig);
+    rig.click("confirm.save");
+    rig.frames(3);
+    assert!(open(&rig) && warned(&rig) && !rig.app().session.dirty, "{}", rig.app().status);
     let _ = std::fs::remove_dir_all(dir);
 }
 

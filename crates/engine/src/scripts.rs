@@ -98,6 +98,10 @@ pub struct Console {
     left: usize,
     /// How many times the history was stepped (undone or redone): a script that did is not one step.
     pub(crate) stepped: usize,
+    /// The project each script running now started from, outermost first, with the plugins'
+    /// state the saves it ran stored: where its one undo step starts. One per script, however
+    /// many times it saves.
+    pub(crate) bases: Vec<Arc<loopcraft_project::Project>>,
 }
 
 impl Console {
@@ -498,8 +502,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
+    s.scripts.bases.push(before.clone());
     let outcome = runner.block(s, &script.lines);
     s.scripts.depth -= 1;
+    let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
     }
@@ -514,7 +520,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // the track armed on it. Saved or opened on the way, it may differ from its file now:
             // it counts as unsaved.
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
-            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
+            // Only the plugins it let go of take the settings they ran with: they load again.
+            let mut restored = before;
+            crate::hosting::carry_removed(s, &base, &mut restored);
+            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
             s.view.arrange.armed = armed;
             s.controllers.program = program;
@@ -533,6 +542,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
     if !script.each && s.path == path && s.scripts.stepped == stepped {
+        // The plugins' own state a save stored on the way is no edit either: the step starts from
+        // it. A state the script loaded is one, and stays in the step.
+        let before = base;
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed =
             !Arc::ptr_eq(&before, &s.project) && (!crate::same_project(&before, &s.project) || s.view.arrange.armed != armed || s.pattern_ids != pattern_ids);

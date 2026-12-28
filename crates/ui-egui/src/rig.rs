@@ -11,6 +11,7 @@ use craft::host::ScriptedFiles;
 use craft::ui::runtime::egui::access::AccessTree;
 use craft::ui::runtime::egui::repaint::NEXT_FRAME;
 use craft::ui::runtime::windows::WindowHost;
+use craft::window::system::NoWindows;
 use egui::{Pos2, Rect, Vec2, ViewportId, vec2};
 use egui_kittest::Harness;
 use loopcraft_engine::{Session, scope};
@@ -104,8 +105,8 @@ impl Rig {
             WindowHost::of(&cc.egui_ctx).keep_access_tree();
             // Nobody listens once the rig is gone.
             cc.egui_ctx.set_repaint_observer(move |info| _ = ask.send(info.delay));
-            // No system to follow: every machine draws the tests alike.
-            let mut app = host(LoopcraftApp::new(session).install(cc, crate::SystemReader::unwatched()).expect("the framework installs on a fresh context"));
+            // No system to follow, nor to ask which mouse buttons are down: every machine runs the tests alike.
+            let mut app = host(LoopcraftApp::new(session).install_on(&cc.egui_ctx, Arc::new(NoWindows)).expect("the framework installs on a fresh context"));
             app.attach_control(ControlChannel::new(rx), None);
             app.attach_files(given);
             app

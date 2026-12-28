@@ -129,25 +129,27 @@ enum Edge {
 }
 
 /// Moves an edge of each clip a grid step later (`way` 1) or earlier (-1). From the start, what a
-/// clip plays stays where it is: the clip gives some of it up or takes some back, no further back
-/// than the start of its source. A clip is never made shorter than a step (or than it is, when it
+/// clip plays stays where it is: the clip gives some of it up or takes some back, no further
+/// than its source goes. A clip is never made shorter than a step (or than it is, when it
 /// is shorter already), nor started before the song. Working on the clip under the cursor, the
 /// cursor stays on it: where the trim left the cursor outside, it goes to the clip's new start (or
 /// to its last step), so the next key finds the same clip.
 fn trim(s: &mut Session, p: &Value, edge: Edge, way: i64) -> Result<Value> {
     let (at, track) = cursor(s, p)?;
     let clips = chosen(s, p, (at, track))?;
-    let (step, follow) = (i64::from(step(s, p, at)), !given(p));
+    let (grid, follow) = (step(s, p, at), !given(p));
+    let step = i64::from(grid);
     let by = way * step;
     let (mut trimmed, mut to) = (Vec::new(), i64::from(at));
     for i in clips {
         let Some(c) = s.project.clips.get(i) else { continue };
-        let (start, end, least) = (i64::from(c.start), i64::from(c.end()), i64::from(c.len).min(step));
-        let (to_start, to_end) = match edge {
-            Edge::End => (start, (end + by).clamp(start + least, i64::from(MAX_TICK).max(start + least))),
-            // (No earlier than the start of its source, nor than the start of the song.)
-            Edge::Start => ((start + by).clamp((start - i64::from(c.offset)).max(0), end - least), end),
+        let (start, end, least) = (i64::from(c.start), i64::from(c.end()), c.len.min(grid));
+        let in_song = |to: i64| to.clamp(0, i64::from(MAX_TICK)) as Tick;
+        let cut = match edge {
+            Edge::End => s.trim_end(c, in_song(end + by), least),
+            Edge::Start => s.trim_start(c, in_song(start + by), least),
         };
+        let (to_start, to_end) = (i64::from(cut.start), i64::from(cut.end()));
         if (to_start, to_end) == (start, end) {
             continue;
         }
@@ -160,8 +162,7 @@ fn trim(s: &mut Session, p: &Value, edge: Edge, way: i64) -> Result<Value> {
                 to
             };
         }
-        let offset = i64::from(c.offset) + to_start - start;
-        sub(s, "playlist.setClip", &json!({"clip": i, "start": to_start, "len": to_end - to_start, "offset": offset}))?;
+        sub(s, "playlist.setClip", &json!({"clip": i, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": cut.audio.untrimmed}))?;
         trimmed.push(i);
     }
     Ok(json!({"trimmed": trimmed, "cursor": [to, track]}))

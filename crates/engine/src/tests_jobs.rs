@@ -134,6 +134,31 @@ fn unmastered(s: &Session) -> Vec<loopcraft_project::Insert> {
 }
 
 #[test]
+fn a_folder_in_place_of_a_later_stem_leaves_the_earlier_files_alone() {
+    let (mut s, dir) = demo("blocked-stem");
+    let params = json!({"path": dir.to_str().unwrap(), "sample_rate": 8000, "split": "channels", "mode": "pattern"});
+    let rendered = s.execute("file.export", &params).unwrap();
+    let stems = rendered["files"].as_array().unwrap();
+    let first = Path::new(stems[0].as_str().unwrap());
+    let second = Path::new(stems[1].as_str().unwrap());
+    std::fs::write(first, b"previous take").unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::create_dir(second).unwrap();
+    let before = files(&dir);
+
+    let (_, result) = background(&mut s, "file.export", &params, |_, _| {});
+    assert!(result.unwrap_err().contains(second.file_name().unwrap().to_str().unwrap()));
+    assert!(second.is_dir());
+    assert!(files(&dir) == before);
+
+    std::fs::remove_dir(second).unwrap();
+    s.execute("file.export", &params).unwrap();
+    assert_ne!(std::fs::read(first).unwrap(), b"previous take");
+    assert!(second.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_cancelled_job_leaves_no_file_and_no_change() {
     let (mut s, dir) = demo("cancel");
     let at = |name: &str| dir.join(name).to_str().unwrap().to_string();

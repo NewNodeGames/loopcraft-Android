@@ -4,6 +4,7 @@
 //! [`Session::execute`]. Nothing here depends on a UI toolkit.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_mcp::roots::Roots;
@@ -26,6 +27,7 @@ mod chansettings;
 mod chanstate;
 mod clipcursor;
 pub mod clips;
+mod cliptrim;
 mod commands;
 pub mod composer;
 pub mod controllers;
@@ -325,10 +327,30 @@ fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
     value
 }
 
+/// The last uid given to an installed plugin in this process. A running copy is known by its uid
+/// and keeps its own settings, and the running copies are the process's (a fresh copy starts in
+/// the state of the live one under its uid, `loopcraft_audio::hosted::set_live`), so every uid,
+/// in any session, is taken from here ([`new_uid`]).
+static LAST_UID: AtomicU64 = AtomicU64::new(0);
+
+/// A uid no plugin of this process has had, taken at once: two sessions never get the same one.
+pub(crate) fn new_uid() -> u64 {
+    LAST_UID.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+/// `project`, come in from outside the session (a file, a host), as the session holds it: its
+/// installed plugins are its own, never running copies some session has under the same uids.
+fn adopted(mut project: Project) -> Arc<Project> {
+    project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+    let mut project = Arc::new(project);
+    prune(&mut project);
+    project
+}
+
 /// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
-/// that never had them.
+/// that never had them. A plugin without a uid of its own gets a new one ([`new_uid`]).
 fn prune(project: &mut Arc<Project>) {
     if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
         for pattern in &mut Arc::make_mut(project).patterns {
@@ -337,7 +359,7 @@ fn prune(project: &mut Arc<Project>) {
     }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
-        Arc::make_mut(project).give_uids();
+        Arc::make_mut(project).give_uids(new_uid);
     }
 }
 
@@ -367,6 +389,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
         play_cut_notes,
         // The file's own, and the playlist's.
         version: _,
+        read_in_part: _,
         title: _,
         info: _,
         tracks: _,
@@ -477,6 +500,9 @@ pub struct Session {
     pub(crate) log: std::collections::VecDeque<views::LogEntry>,
     /// What scripts answered, and the macro being recorded (View ▸ Script output).
     pub(crate) scripts: scripts::Console,
+    /// The warnings for the installed plugins the command running let go of with older settings
+    /// than they ran with ([`hosting::let_go`]): its answer gives them.
+    pub(crate) unkept: Vec<String>,
     /// The project the rack's selection (channel ids) was last checked against.
     rack_held: Held,
     /// The most frames an export or a render to audio makes at once: a longer range is refused
@@ -502,8 +528,7 @@ impl Default for Session {
 impl Session {
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
-        let mut project = Arc::new(project);
-        prune(&mut project);
+        let project = adopted(project);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
@@ -555,6 +580,7 @@ impl Session {
             effect_clip: None,
             log: std::collections::VecDeque::new(),
             scripts: scripts::Console::default(),
+            unkept: Vec::new(),
             rack_held: Held::default(),
             render_limit: loopcraft_audio::MAX_RENDER_FRAMES,
             keep_recent: false,
@@ -842,8 +868,8 @@ impl Session {
     }
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let from = if back { &mut self.undo } else { &mut self.redo };
+        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -855,7 +881,12 @@ impl Session {
             self.track_edits = self.track_edits.wrapping_add(1);
         }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
-        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
+        let (left, mut was) = (self.project.clone(), self.project.clone());
+        hosting::let_go(self, &left, Some(&mut was), &p);
+        hosting::carry_states(&self.project, &mut p);
+        self.project = p;
+        let to = if back { &mut self.redo } else { &mut self.undo };
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -888,8 +919,14 @@ impl Session {
         self.cancel_placing_jobs();
         self.metronome_insert = None;
         self.monitor_insert = None;
-        self.project = Arc::new(project);
-        prune(&mut self.project);
+        // Its installed plugins are its own, not the running ones of the project it replaces.
+        let project = adopted(project);
+        // Those of the project it replaces go: only a script running, should it fail, has a use for
+        // their settings, as it goes back to that project.
+        if !self.scripts.bases.is_empty() {
+            hosting::let_go(self, &self.project.clone(), None, &project);
+        }
+        self.project = project;
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -958,26 +995,57 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        // A save keeps the plugins' own state in the open project too, before the snapshot the
+        // command is compared with: what is saved is no edit, but later undo steps, copies and
+        // saves start from it.
+        let mut unstored = self.project.clone();
+        let too_large = if commands::saves(self, id, params) { hosting::store_states(self) } else { Vec::new() };
+        let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
+        let mut from_base = false;
         if cmd.from_gesture_base
             && cmd.history
             && let Some(began) = self.gesture_base(id, params).cloned()
         {
             self.project = began;
+            from_base = true;
         }
         autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
+            // What it let go of comes back as it was.
+            self.unkept.clear();
+            // A script that failed may have let go of installed plugins, which load again: it put
+            // the project back with the settings they had. The gesture's start holds older ones,
+            // and a save that failed left the project it stored, which goes back too.
+            if !from_base && !Arc::ptr_eq(&before, &self.project) {
+                hosting::carry_states(&self.project, &mut unstored);
+            }
             // The selection and the armed track go back with the project: they may name what the
-            // command made or moved before it failed.
-            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
+            // command made or moved before it failed. A save that failed stored nothing either.
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
             return result;
+        }
+        // A script running starts its one step from what was saved too, the states it loaded aside.
+        // It is carried into each script's start as it happens: nothing is kept per save.
+        if !Arc::ptr_eq(&unstored, &before) {
+            for base in &mut self.scripts.bases {
+                hosting::carry_stored(&unstored, &before, Arc::make_mut(base));
+            }
+        }
+        // A gesture under way goes on from the project as it began, but with what was just saved.
+        if !Arc::ptr_eq(&unstored, &before)
+            && self.last_drag.is_some()
+            && let Some((began, ..)) = self.undo.last_mut()
+        {
+            let was = began.clone();
+            hosting::copy_states(&before, Arc::make_mut(began));
+            self.live.take_begins_at(&was, began);
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);
@@ -1010,6 +1078,8 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
+                    let (left, now) = (before.clone(), self.project.clone());
+                    hosting::let_go(self, &left, Some(&mut before), &now);
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
@@ -1018,17 +1088,28 @@ impl Session {
                         self.undo.remove(0);
                     }
                     self.last_drag = drag;
-                } else if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
-                    // The gesture is back where it began: its step would undo nothing. What it
-                    // does next starts a step again.
-                    self.undo.pop();
-                    self.last_drag = None;
+                } else {
+                    // A plugin the gesture lets go of later leaves its settings in its step too,
+                    // and one it put in on the way (not in the step) in each script's start.
+                    if let Some(mut began) = self.undo.pop() {
+                        let now = self.project.clone();
+                        hosting::let_go(self, &before, Some(&mut began.0), &now);
+                        self.undo.push(began);
+                    }
+                    if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                        // The gesture is back where it began: its step would undo nothing. What it
+                        // does next starts a step again.
+                        self.undo.pop();
+                        self.last_drag = None;
+                    }
                 }
                 self.redo.clear();
                 self.dirty = true;
             }
         }
         self.sync();
+        // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
+        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
         result.map(|value| with_warnings(value, failed))
     }
 

@@ -910,6 +910,11 @@ pub fn reopen() -> Option<String> {
     with(|prefs| prefs.recent_projects.first().filter(|path| prefs.reopen_last && std::path::Path::new(path).is_file()).cloned())
 }
 
+/// Whether `port` is the MIDI output port picked (Settings ▸ MIDI).
+pub fn midi_output_port_is(port: &str) -> bool {
+    with(|prefs| prefs.midi_output_port == port)
+}
+
 /// Whether a double-click on a pattern always opens the piano roll, steps or not (Settings ▸ General).
 pub fn always_piano_roll() -> bool {
     with(|prefs| prefs.always_piano_roll)
@@ -1203,7 +1208,18 @@ impl Session {
         self.record_audio = prefs.record_audio;
         self.record = prefs.record;
         self.controllers.switches = prefs.controllers;
-        store(Some(prefs.clone().clamped()));
+        // The renderer sends the MIDI notes and clock: it hears of the switches before it renders again,
+        // and of another port, whose host opens it later: what the song plays from here waits for it.
+        let (notes, sync) = (prefs.controllers.midi_output, prefs.controllers.midi_sync);
+        let prefs = prefs.clone().clamped();
+        let port = self.controllers.has_output_host && with(|old| old.midi_output_port != prefs.midi_output_port);
+        self.with_renderer(|r| {
+            r.set_midi_out(notes, sync);
+            if port {
+                r.hold_midi(true);
+            }
+        });
+        store(Some(prefs));
         self.sync();
     }
 }

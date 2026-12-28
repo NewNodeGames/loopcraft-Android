@@ -41,6 +41,8 @@ craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Template names compared as a folder that normalises Unicode sees them (HFS+, APFS).
+unicode-normalization = "0.1"
 # The command line of loopcraft-cli (RFC-0018); the generators are dev-dependencies, for the man pages and completions.
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

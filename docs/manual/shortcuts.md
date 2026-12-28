@@ -17,7 +17,7 @@ bound on your machine.
 | <kbd>Shift</kbd>+<kbd>R</kbd> | Record on and off |
 | <kbd>Ctrl</kbd>+<kbd>E</kbd> | Step edit on and off (over the playlist with clips selected, it splits them at the playhead) |
 | <kbd>L</kbd> | Pattern / song mode |
-| <kbd>F10</kbd>, <kbd>Alt</kbd>+a menu's first letter | The menu bar: see [Keyboard and screen readers](interface.md#keyboard-and-screen-readers) |
+| <kbd>F10</kbd>, <kbd>Alt</kbd>+a menu's first letter (not on macOS) | The menu bar: see [Keyboard and screen readers](interface.md#keyboard-and-screen-readers) |
 | <kbd>F5</kbd> <kbd>F6</kbd> <kbd>F7</kbd> <kbd>F9</kbd> | Playlist, channel rack, piano roll, mixer |
 | <kbd>Alt</kbd>+<kbd>F8</kbd> | Browser |
 | <kbd>F8</kbd> | Plugin picker |

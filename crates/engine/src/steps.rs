@@ -75,8 +75,12 @@ pub(crate) fn each(s: &mut Session, p: &Value, descending: bool, run: fn(&mut Se
         list.reverse();
     }
     let mut last = Value::Null;
+    // Each channel's warnings are the answer's too.
+    let mut warnings = Vec::new();
     for &i in &list {
         last = run(s, &one(i))?;
+        let said = last.get("warnings").and_then(Value::as_array).into_iter().flatten();
+        warnings.extend(said.filter_map(Value::as_str).map(String::from));
     }
     if list.len() == 1 {
         return Ok(last);
@@ -84,7 +88,7 @@ pub(crate) fn each(s: &mut Session, p: &Value, descending: bool, run: fn(&mut Se
     if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
         s.channel = at;
     }
-    Ok(json!({"channels": list.len()}))
+    Ok(crate::with_warnings(json!({"channels": list.len()}), warnings))
 }
 
 fn select_many(s: &mut Session, p: &Value) -> Result<Value> {

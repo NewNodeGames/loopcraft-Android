@@ -4,7 +4,7 @@
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, NOTE_COLORS, Note, Pattern,
-    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track,
+    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track, Untrimmed,
 };
 use serde_json::{Value, json};
 
@@ -267,7 +267,7 @@ pub const CORE: &[Command] = &[
         "Change clip",
         "",
         "",
-        "clip, track?, start?, len?, offset?, muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
+        "clip, track?, start?, len? (moves the end; a reversed clip grows no further than its sample), offset?, untrimmed? ({lead, len} in ticks: the whole play a trimmed reversed clip is a part of, null for none), muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
         playlist_set_clip,
     ),
     cmd("playlist.removeClip", "Delete clip", "", "", "clip", playlist_remove_clip),
@@ -550,8 +550,14 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
     let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    let project: Project = serde_json::from_slice(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
-    let warnings = s.replace_project(project, Some(path.to_string()));
+    let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
+    // Saving over a newer file would lose what this version left out of it: it opens untitled, so
+    // a save asks where to.
+    let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
+    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
+    if newer {
+        warnings.push("it opens untitled, so that saving does not replace the newer file".into());
+    }
     prefs::remember(s, path);
     Ok(json!({"warnings": warnings}))
 }
@@ -562,7 +568,8 @@ fn file_save_as(s: &mut Session, p: &Value) -> Result<Value> {
     file_save(s, p)
 }
 
-fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
+/// Where [`file_save`] writes the project.
+fn save_path(s: &Session, p: &Value) -> Result<String> {
     let mut path = match p.get("path") {
         None | Some(Value::Null) => s.path.clone().ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?,
         // A path that is given but is none is an error, not a save in place.
@@ -571,16 +578,34 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
+    Ok(path)
+}
+
+fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = save_path(s, p)?;
     let json = project_bytes(s)?;
-    // The file this save replaces is kept as a backup first.
-    let out = crate::workspace::back_up(&path);
-    // Atomic: a failed save never truncates the previous file.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 
-fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
-    crate::hosting::store_states(s);
+/// The commands that write the project file. The session stores the installed plugins' current
+/// state into the open project before it runs one, outside the step the command is compared with,
+/// so the file holds what is heard without that counting as an edit.
+const SAVES: [&str; 3] = ["file.save", "file.saveAs", "file.saveNewVersion"];
+
+/// Whether command `id` with `params` is one of [`SAVES`] and has a file to write to: without one
+/// it is refused, and no installed plugin is asked for its state.
+pub(crate) fn saves(s: &Session, id: &str, params: &Value) -> bool {
+    SAVES.contains(&id)
+        && match id {
+            "file.save" => save_path(s, params).is_ok(),
+            "file.saveAs" => path_of(params).is_ok(),
+            _ => s.path.is_some(),
+        }
+}
+
+/// The project as saved: the session has stored the plugins' state into it (see [`SAVES`]).
+fn project_bytes(s: &Session) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
 }
 
@@ -740,9 +765,10 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     room_in_rack(s, 1)?;
     let i = index(p, "channel", s.channel)?;
     let was = channel_ids(s);
-    let project = s.edit();
-    let src = project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let unkept = crate::hosting::copied(s, &mut src.plugin, "copy");
     let src_id = src.id;
+    let project = s.edit();
     let new = project.add_channel(src).ok_or_else(rack_full)?;
     let new_id = project.channels.get(new).map_or(0, |c| c.id);
     for pat in &mut project.patterns {
@@ -755,7 +781,7 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     project.channels.insert(i + 1, ch);
     project.follow_channels(&was);
     s.channel = i + 1;
-    Ok(json!({"channel": i + 1}))
+    Ok(crate::with_warnings(json!({"channel": i + 1}), unkept.into_iter().collect()))
 }
 
 fn channel_move(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1090,8 +1116,13 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = tick(p, "offset") {
         clip.offset = v;
     }
+    if let Some(whole) = p.get("untrimmed") {
+        clip.audio.untrimmed = untrimmed(whole, &clip)?;
+    }
     if let Some(v) = tick(p, "len") {
-        clip.len = v.max(1);
+        // An offset or a whole play given with it says what the clip plays: it is taken as it is.
+        let as_given = p.get("offset").is_some() || p.get("untrimmed").is_some();
+        clip = if as_given { Clip { len: v.max(1), ..clip } } else { s.trim_end(&clip, clip.start.saturating_add(v), 1) };
         if matches!(clip.source, ClipSource::Automation { .. }) {
             let restored = (clip.len, clip.offset) == (original_len, original_offset);
             clip.audio.automation_trimmed = if restored { audio.automation_trimmed } else { Some(true) };
@@ -1105,17 +1136,31 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn untrimmed(value: &Value, clip: &Clip) -> Result<Option<Untrimmed>> {
+    let whole: Option<Untrimmed> = serde_json::from_value(value.clone()).map_err(|e| Error::BadParam(format!("'untrimmed': {e}")))?;
+    if whole.is_some() && !clip.plays_backwards() {
+        return Err(Error::BadParam("'untrimmed' is for reversed audio clips".into()));
+    }
+    if whole.is_some_and(|whole| !whole.in_range()) {
+        return Err(Error::BadParam("'untrimmed' is out of range".into()));
+    }
+    Ok(whole)
+}
+
 /// `playlist.setClip` on `clips` (and the groups they are in): each one's length changes by
 /// `dlen`, and a shortening stops at `least` (1 when omitted), or at the clip's own length when it
 /// is already shorter. One command for every clip, so one undo step.
 fn set_clip_lengths(s: &mut Session, p: &Value) -> Result<Value> {
     let list = crate::arrange::clip_list(s, p)?;
     let (by, least) = (delta(p, "dlen"), i64::from(tick(p, "least").unwrap_or(1).max(1)));
-    let clips = &mut s.edit().clips;
     for i in list {
-        let Some(clip) = clips.get_mut(i) else { continue };
+        let Some(clip) = s.project.clips.get(i) else { continue };
         let len = i64::from(clip.len);
-        clip.len = len.saturating_add(by).max(least.min(len)).clamp(1, i64::from(MAX_TICK)) as u32;
+        let len = len.saturating_add(by).max(least.min(len)).clamp(1, i64::from(MAX_TICK)) as u32;
+        let cut = s.trim_end(clip, clip.start.saturating_add(len), 1);
+        if let Some(clip) = s.edit().clips.get_mut(i) {
+            *clip = cut;
+        }
     }
     Ok(Value::Null)
 }
@@ -1324,6 +1369,8 @@ pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut boo
 // ---- more file commands ----
 
 fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
+    // What loading one of the user's had to say, as opening a project says it.
+    let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
     if flag(p, "own")? == Some(true) {
@@ -1331,8 +1378,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
-        s.replace_project(project, None);
-        return Ok(Value::Null);
+        return Ok(said(s.replace_project(project, None)));
     }
     let project = match name {
         "basic" => prefs::new_project(),
@@ -1347,8 +1393,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
             (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
         },
     };
-    s.replace_project(project, None);
-    Ok(Value::Null)
+    Ok(said(s.replace_project(project, None)))
 }
 
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
@@ -1571,7 +1616,7 @@ fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let picked: Vec<Note> = note_indexes(p, notes.len())?.into_iter().filter_map(|i| notes.get(i).cloned()).collect();
     let (first, last) = picked.iter().fold((u32::MAX, 0), |(a, b), n| (a.min(n.start), b.max(n.start.saturating_add(n.len))));
     // By default the copy follows the original, on the step grid.
-    let offset = tick(p, "offset").unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1) * STEP);
+    let offset = tick(p, "offset").unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1).saturating_mul(STEP));
     let from = notes.len();
     notes.extend(picked.into_iter().map(|n| Note { start: n.start.saturating_add(offset).min(MAX_TICK), ..n }));
     Ok(json!({"indexes": (from..notes.len()).collect::<Vec<_>>()}))
@@ -1854,6 +1899,38 @@ fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project written by a newer LoopCraft that uses an instrument this version does not know
+    /// still opens (sanitise's "what this one does not know was left out"), rather than not at all.
+    #[test]
+    fn a_newer_project_with_an_unknown_instrument_still_opens() {
+        let mut s = Session::default();
+        s.execute("channel.step", &json!({"channel": 0, "step": 4})).unwrap();
+        // A later format, and a later build that added the instrument without a new format number.
+        for version in [loopcraft_project::VERSION + 1, loopcraft_project::VERSION] {
+            let mut doc = serde_json::to_value(&*s.project).unwrap();
+            doc["version"] = json!(version);
+            // The instrument of the channel the notes are on.
+            doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+            let dir = std::env::temp_dir().join(format!("loopcraft-newer-{}-{version}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("from-a-newer-version.loopproj");
+            std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+            let mut opened = Session::default();
+            let out = opened.execute("file.open", &json!({"path": path}));
+            std::fs::remove_dir_all(&dir).unwrap();
+            let out = out.unwrap_or_else(|e| panic!("format {version}: the whole project is refused: {e}"));
+            assert!(out["warnings"].to_string().contains("newer LoopCraft"), "{out}");
+            assert!(!opened.project.patterns[0].notes.is_empty(), "{out}");
+            assert_eq!(opened.project.patterns[0].notes, s.project.patterns[0].notes, "the notes the user wrote are there");
+            assert_eq!(opened.project.channels.len(), s.project.channels.len(), "their channel stays");
+            assert!(opened.project.channels[0].muted, "and plays nothing in place of the unknown instrument");
+            // Saving does not silently replace the newer file with what is left of it.
+            assert_eq!(opened.path, None, "format {version}");
+            assert!(opened.execute("file.save", &json!({})).is_err(), "a save asks where to");
+        }
+    }
 
     /// The playlist's Lengthen and Shorten keys: one command changes every taken clip's length, a
     /// shortening stops at a cell (or at a clip already shorter than one), and the press is one

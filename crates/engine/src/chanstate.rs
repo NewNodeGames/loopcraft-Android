@@ -25,11 +25,14 @@ pub const COMMANDS: &[Command] = &[
 
 /// Gives `dst` the sound of `src`. `dst` stays the channel it is: its id (and so its notes), its
 /// mixer track, mute, solo, rack group, the keyboard it receives notes from and the channels
-/// layered under it.
+/// layered under it. An installed plugin is loaded anew, in the state `src` has.
 fn adopt(dst: &mut Channel, src: Channel) {
     let layer = std::mem::take(&mut dst.settings.layer);
     *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), input: dst.input.take(), ..src };
     dst.settings.layer = layer;
+    if let Some(hosted) = &mut dst.plugin.hosted {
+        hosted.uid = 0;
+    }
 }
 
 fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
@@ -39,11 +42,13 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = index(p, "channel", s.channel)?;
     let mut state = Channel::default();
-    adopt(&mut state, s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone());
+    let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let unkept = crate::hosting::copied(s, &mut src.plugin, "file");
+    adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
     // Atomic: a failed save never truncates the file that was there.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(json!({"path": path}))
+    Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {

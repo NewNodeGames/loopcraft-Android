@@ -111,7 +111,11 @@ what is heard) and `one_track` (true writes one track for all channels). A WAV f
 
 ### Templates
 
-`file.saveAsTemplate {"name"}` keeps the project as a template of the user's. `file.templates`
+`file.saveAsTemplate {"name", "replace"?}` keeps the project as a template of the user's. A name
+whose file one of the user's templates already has (names are cleaned to a file name, and compared
+whatever their case) is refused unless `"replace": true` is given; the result says whether it
+`replaced` one. File ▸ Save as template… asks before it replaces one. A template file that is a
+link is never saved through: that save is refused. `file.templates`
 lists the built-in names, then the user's templates by file name.
 
 `file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
@@ -188,14 +192,14 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `fade_out_past` (ticks past the clip's end the fade out reaches silence; a new `fade_out` alone sets it to 0; given, `fade_out` may begin before the clip), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.chopMarkers` | `clip`. Cuts a forward audio clip where the markers of its sample (a WAV file's cue points) play, as playback reaches them (the clip's offset, stretch and pitch, the sampler's pitch, tempo and loop, the song's tempo); each part's offset has it play on from its marker, and what plays before the first marker stays the first part. Refused when the sampler plays backwards or no marker plays inside the clip. Answers `clips` as `playlist.chop` does |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
-| `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.setClip` | `start` moves the clip, then `len` moves its end: a reversed clip still plays what it did from its start, and grows no further than its sample. With `offset` or `untrimmed` too, a reversed clip takes any `len` as it is. `offset` slides what a clip plays under it (slip editing). `untrimmed` (`{lead, len}` in ticks, or null) is the whole backwards play that a trimmed reversed clip is a part of, begun `lead` ticks before it |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
 A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has

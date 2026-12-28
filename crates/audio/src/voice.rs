@@ -12,6 +12,7 @@ use loopcraft_project::{granular as gr, piano, strings as sg};
 
 use crate::additive::{Partials, Strike};
 use crate::granular::Grains;
+use crate::rounds::Rounds;
 use crate::sculpt::{Sculpt, drawn};
 use crate::strings::{Ensemble, Tone};
 use crate::wavetable::Scanner;
@@ -75,6 +76,30 @@ const ACCENT_SWEEP: f32 = 2.0;
 const ACCENT_FEEDBACK: f32 = 0.3;
 const ACCENT_LEVEL: f32 = 0.5;
 
+/// The fewest frames a loop goes around: a shorter one is not played.
+const MIN_LOOP: f64 = 2.0;
+
+/// The loop region the sampler `p` goes around in a sample `frames` long, in frames, and whether
+/// it bounces (ping-pong) instead of wrapping; `None` when it plays the sample once.
+pub fn loop_of(p: &Plugin, frames: f64) -> Option<(f64, f64, bool)> {
+    let mode = p.get(sampler::LOOP) as usize;
+    let (_, (a, b)) = sampler::regions(p);
+    let (a, b) = (f64::from(a) * frames, f64::from(b) * frames);
+    (p.kind == PluginKind::Sampler && mode > 0 && b - a >= MIN_LOOP).then_some((a, b, mode == 2))
+}
+
+/// How many frames of the end of its loop `(start, end)` the sampler `p` crosses over into the
+/// loop's start (one that wraps), in a sample of `rate` frames a second.
+pub fn crossfade(p: &Plugin, (a, b): (f64, f64), rate: f64) -> f64 {
+    (f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * rate).min((b - a) / 2.0)
+}
+
+/// How many times a grid to add to a number, and take away again, to round it to that grid.
+const ROUNDS_TO_GRID: f64 = 1.5 * (1_u64 << 52) as f64;
+
+/// The most steps, and the furthest places in steps of the grid, that a read head is skipped ahead by.
+const FURTHEST: f64 = (1_u64 << 62) as f64;
+
 /// What a read head plays of its buffer.
 struct Cut {
     /// The playable region in source frames, end exclusive.
@@ -93,12 +118,11 @@ impl Cut {
     /// The sampler's: its start and end, loop, direction, gain and declick parameters.
     fn of_sampler(p: &Plugin, buf: &AudioBuffer) -> Self {
         let frames = buf.frames() as f64;
-        let ((lo, hi), (a, b)) = sampler::regions(p);
+        let ((lo, hi), _) = sampler::regions(p);
         let at = |fraction: f32| f64::from(fraction) * frames;
-        let mode = p.get(sampler::LOOP) as usize;
         Cut {
             span: (at(lo), at(hi)),
-            looped: (mode > 0).then(|| (at(a), at(b), mode == 2)),
+            looped: loop_of(p, frames),
             reverse: p.get(sampler::REVERSE) >= 0.5,
             rate: f64::from(buf.sample_rate),
             gain: db_to_gain(p.get(sampler::GAIN)),
@@ -148,6 +172,9 @@ struct Playhead {
     span: (f64, f64),
     /// The loop region in source frames, and whether it bounces (ping-pong) instead of wrapping.
     looped: Option<(f64, f64, bool)>,
+    /// What every place a looping head has or gets to is a multiple of (0 = anything): coarse
+    /// enough that they add up exactly, so that [`Playhead::skip`] can tell where it gets to.
+    grid: f64,
     gain: f32,
     /// The last frame put out, and what is left of the step at the last loop wrap: the jump per
     /// side and how much of it is still applied (1 → 0). Fading the step out instead of
@@ -208,6 +235,18 @@ pub fn clip_scatter(p: &Plugin) -> (f64, f64) {
     (if wobble == 0.0 { 1.0 } else { detune(wobble, seed) }, f64::from(roam) * f64::from(drawn(seed)))
 }
 
+/// The finest grid on which places in a buffer of `frames`, and twice as far, add up exactly.
+fn fineness(frames: usize) -> f64 {
+    frames.next_power_of_two() as f64 / (1_u64 << 50) as f64
+}
+
+/// `x` rounded to a multiple of `grid`, a power of two (0 = left as it is).
+#[inline]
+fn on_grid(x: f64, grid: f64) -> f64 {
+    let far = grid * ROUNDS_TO_GRID;
+    (x + far) - far
+}
+
 impl Playhead {
     /// The sampler's finer points, for a note at `vel` (0..1, and as struck): how it reads
     /// between frames, the crossfade of its loop, where in the region it starts, and how much of
@@ -215,12 +254,12 @@ impl Playhead {
     fn refine(&mut self, p: &Plugin, vel: f32, struck: f32) {
         self.cubic = p.get(sampler::INTERPOLATION) >= 0.5;
         if let Some((a, b, false)) = self.looped {
-            self.cross = (f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * f64::from(self.buf.sample_rate)).min((b - a) / 2.0);
+            self.cross = on_grid(crossfade(p, (a, b), f64::from(self.buf.sample_rate)), self.grid);
         }
         let (room, forwards) = (self.span.1 - self.span.0, self.step.signum());
         let into = f64::from(p.get(sampler::VEL_START) * (1.0 - vel)) * room;
         if into > 0.0 {
-            self.pos += forwards * into;
+            self.pos += on_grid(forwards * into, self.grid);
         }
         self.home = self.pos;
         self.roam = forwards * f64::from(p.get(sampler::RANDOM_START)) * (room - into).max(0.0);
@@ -236,7 +275,7 @@ impl Playhead {
     /// sampler asks for either. Before the note's first frame.
     fn scatter(&mut self, seed: u32) {
         if self.roam != 0.0 {
-            self.pos = self.home + self.roam * f64::from(drawn(seed));
+            self.pos = self.home + on_grid(self.roam * f64::from(drawn(seed)), self.grid);
         }
         if self.wobble != 0.0 {
             self.step = self.pace * detune(self.wobble, seed);
@@ -248,28 +287,62 @@ impl Playhead {
         if self.cubic { cubic(&self.buf, pos) } else { self.buf.frame_at(pos) }
     }
 
-    /// Turns the read head around for a clip that is `age` output frames in and has `left` to go:
-    /// it plays what the clip would have played of the region, from where that would have ended
-    /// (the clip's end or the region's, whichever comes first) back to where it began, and no
+    /// Turns the read head around for a clip that plays `len` output frames, `played` of which have
+    /// gone by: it plays what the clip would have played of the region, from where that would have
+    /// ended (the clip's end or the region's, whichever comes first) back to where it began, and no
     /// further. A clip that begins outside the region stays as silent as it was. `ratio` is the
     /// speed the voice plays the head at (a repitched clip's, half speed's), which sets how far
     /// through the region an output frame goes.
-    fn flip(&mut self, age: f64, left: f64, ratio: f64) {
-        let step = self.step * ratio;
-        let mut begun = self.pos - age * step;
-        if begun < self.span.0 && self.span.0 - begun < 1e-6 {
-            begun = self.span.0;
-        }
+    fn flip(&mut self, played: f64, len: f64, ratio: f64) {
+        let (begun, step) = (self.pos, self.step * ratio);
+        self.step = -self.step;
         if (self.span.0..self.span.1).contains(&begun) {
-            let end = (self.pos + left * step).clamp(self.span.0 - 1.0, self.span.1);
+            let end = on_grid(begun + len * step, self.grid).clamp(self.span.0 - 1.0, self.span.1);
             self.span = if step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
             let start = end - step.signum();
             // A head that starts past the loop runs away from it: it would be taken to have crossed
             // the loop's edge, and be moved into it.
             self.looped = self.looped.filter(|(a, b, _)| if step > 0.0 { start >= *a } else { start < *b });
-            self.pos = start - age * step;
+            self.pos = start;
+            self.skip(played, ratio);
         }
-        self.step = -self.step;
+    }
+
+    /// Moves the head to where it is after `frames` output frames at `ratio` times its step, round
+    /// its loop as [`Playhead::next`] goes. However many they are, this takes no longer.
+    fn skip(&mut self, frames: f64, ratio: f64) {
+        let step = on_grid(self.step * ratio, self.grid);
+        let Some((a, b, bounce)) = self.looped.filter(|_| step != 0.0 && !step.is_nan() && self.pos.is_finite()) else {
+            self.pos += step * frames;
+            return;
+        };
+        let units = |place: f64| (place / self.grid).clamp(-FURTHEST, FURTHEST) as i128;
+        let rounds =
+            Rounds { edges: (units(a), units(b)), cross: units(self.cross), bounce, span: (units(self.span.0), units(self.span.1)), frame: units(1.0) };
+        let whole = frames.clamp(0.0, FURTHEST).floor();
+        let Some((pos, on)) = rounds.after((units(self.pos), units(step)), whole as i128) else {
+            // Not a number: the voice ends.
+            self.pos = f64::NAN;
+            return;
+        };
+        if on.signum() as f64 != step.signum() {
+            self.step = -self.step;
+        }
+        self.pos = pos as f64 * self.grid + on_grid(self.step * ratio * (frames - whole), self.grid);
+    }
+
+    /// Takes the head, past an edge of its loop, to where the loop goes on.
+    fn go_round(&mut self, (a, b, bounce): (f64, f64, bool)) {
+        let over = self.step > 0.0;
+        if bounce {
+            self.pos = 2.0 * (if over { b } else { a }) - self.pos;
+            self.step = -self.step;
+        } else {
+            // What crossed over has been played: the loop goes on behind it.
+            let around = b - a - self.cross;
+            self.pos += if over { -around } else { around };
+        }
+        self.pos = self.pos.clamp(a, b - 1.0);
     }
 
     /// Plays all of `buf` instead, once and forwards from `secs` in, at the pitch and level it had.
@@ -277,6 +350,7 @@ impl Playhead {
         let rate = f64::from(buf.sample_rate);
         self.step = self.step.abs() * rate / f64::from(self.buf.sample_rate.max(1));
         (self.span, self.pos, self.looped) = ((0.0, buf.frames() as f64), secs.max(0.0) * rate, None);
+        self.grid = 0.0;
         self.fade_out = if self.step > 0.0 { f64::from(self.fade) / self.step } else { 0.0 };
         self.buf = buf;
     }
@@ -290,14 +364,19 @@ impl Playhead {
             ms if ms > 0.0 => 1000.0 / (ms * sr),
             _ => 0.0,
         };
+        // A loop needs at least two frames to go around.
+        let looped = cut.looped.filter(|(a, b, _)| b - a >= MIN_LOOP);
+        let grid = if looped.is_some() { fineness(buf.frames()) } else { 0.0 };
+        let on_grid = |place: f64| on_grid(place, grid);
+        let (span, skip) = ((on_grid(span.0), on_grid(span.1)), on_grid(skip));
         let (pos, step) = if reverse { (span.1 - 1.0 - skip, -speed) } else { (span.0 + skip, speed) };
         Playhead {
             buf,
             pos,
             step,
             span,
-            // A loop needs at least two frames to go around.
-            looped: cut.looped.filter(|(a, b, _)| b - a >= 2.0),
+            looped: looped.map(|(a, b, bounce)| (on_grid(a), on_grid(b), bounce)),
+            grid,
             gain: cut.gain,
             last: (0.0, 0.0),
             seam: (0.0, 0.0, 0.0),
@@ -318,16 +397,7 @@ impl Playhead {
         if let Some((a, b, bounce)) = self.looped {
             let (over, under) = (self.step > 0.0 && self.pos >= b, self.step < 0.0 && self.pos < a);
             if over || under {
-                let edge = if over { b } else { a };
-                if bounce {
-                    self.pos = 2.0 * edge - self.pos;
-                    self.step = -self.step;
-                } else {
-                    // What crossed over has been played: the loop goes on behind it.
-                    let around = b - a - self.cross;
-                    self.pos += if over { -around } else { around };
-                }
-                self.pos = self.pos.clamp(a, b - 1.0);
+                self.go_round((a, b, bounce));
                 if !bounce && self.cross == 0.0 {
                     let (l, r) = self.read(self.pos);
                     self.seam = (self.last.0 - l, self.last.1 - r, 1.0);
@@ -364,7 +434,7 @@ impl Playhead {
             gain *= (self.age * self.fade).min(out).min(1.0);
             self.age += 1.0;
         }
-        self.pos += self.step * f64::from(bend);
+        self.pos += on_grid(self.step * f64::from(bend), self.grid);
         Some((l * gain, r * gain))
     }
 }
@@ -1026,13 +1096,27 @@ impl Voice {
     /// Plays as the audio clip asks: at `gain` (linear), with fades of `fades` (in, out) frames,
     /// the fade out reaching silence `fades.2` frames past the clip's end, shaped as `curves` say,
     /// at the ends of a clip that is `age` frames in and has `left` to go (each counted from the
-    /// fade `trimmed` frames beyond it), and `reversed` what it would have played of the sample,
-    /// backwards: the mirror image of the clip played forwards.
-    pub fn shape(&mut self, gain: f32, fades: (f64, f64, f64), curves: (FadeCurve, FadeCurve), (age, left): (f64, f64), trimmed: (f64, f64), reversed: bool) {
-        if reversed && let Source::Sample(head) = &mut self.src {
-            head.flip(age, left, f64::from(self.ratio));
-        }
+    /// fade `trimmed` frames beyond it).
+    pub fn shape(&mut self, gain: f32, fades: (f64, f64, f64), curves: (FadeCurve, FadeCurve), (age, left): (f64, f64), trimmed: (f64, f64)) {
         self.clip = Some(ClipShape { gain, age: age + trimmed.0, fade_in: fades.0, left: left + trimmed.1, fade_out: fades.1, past: fades.2, curves });
+    }
+
+    /// Plays, from block frame `at`, what a clip `len` frames long plays of the sample, backwards:
+    /// the mirror image of the clip played forwards, from `played` frames into it. What went by of the
+    /// sampler's delay by then still puts off the clip's end and its fades, by `late` frames of this tempo.
+    pub fn reverse(&mut self, at: usize, (played, late): (f64, f64), len: f64) {
+        let waited = (self.delay.saturating_sub(at) as f64).min(played.floor());
+        self.delay -= waited as usize;
+        self.counted = self.delay;
+        // (One that stops where the next part starts does so whatever it waited.)
+        self.gate += if self.cut_at_gate { waited } else { late };
+        if let Some(clip) = &mut self.clip {
+            clip.age -= late;
+            clip.left += late;
+        }
+        if let Source::Sample(head) = &mut self.src {
+            head.flip(played - waited, len, f64::from(self.ratio));
+        }
     }
 
     /// The audio of a frozen track is the sound itself, to the frame: it starts at full level,
@@ -1139,6 +1223,11 @@ impl Voice {
     /// where it had got to): what it is held for and cut off at counts from there.
     pub fn played_to(&mut self, at: usize) {
         self.counted = self.counted.max(at);
+    }
+
+    /// The block frame the voice has played the block up to; where it starts, before it plays.
+    pub fn played_up_to(&self) -> usize {
+        self.counted
     }
 
     /// A new block starts, `frames` after the last: the voice's frames count from its first, or

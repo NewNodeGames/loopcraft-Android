@@ -92,12 +92,18 @@ pub(crate) struct State {
 /// it has no such channel), with the next one when `stereo`. One channel stays one (a mono file)
 /// or, with `mono_files` off, is both sides of a stereo file.
 pub(crate) fn chosen(mut audio: AudioBuffer, first: usize, stereo: bool, mono_files: bool) -> AudioBuffer {
-    let first = if first < audio.channels.len() { first } else { 0 };
-    audio.channels = audio.channels.into_iter().skip(first).take(if stereo { 2 } else { 1 }).collect();
+    let (first, count) = picked(audio.channels.len(), first, stereo);
+    audio.channels = audio.channels.into_iter().skip(first).take(count).collect();
     if audio.channels.len() == 1 && !mono_files {
         audio.channels.extend_from_within(..);
     }
     audio
+}
+
+/// The channels [`chosen`] takes of a capture of `channels`: the first, and how many.
+pub(crate) fn picked(channels: usize, first: usize, stereo: bool) -> (usize, usize) {
+    let first = if first < channels { first } else { 0 };
+    (first, channels.saturating_sub(first).min(if stereo { 2 } else { 1 }))
 }
 
 /// Seconds by which a take is late as far as anyone says: the output's latency, the input's and
@@ -124,6 +130,8 @@ impl LoopcraftApp {
             lap: self.rec.lap.filter(|_| prefs.loop_record || !self.rec.whole),
             stack: prefs.loop_record,
             rate: self.session.with_renderer(|r| r.sample_rate()) as u32,
+            // (The channels of the capture it is made of: told by the caller, who chose them.)
+            input: (0, 0),
         };
         // Starting on (or rounding up to) the end of a lap: the song has wrapped, so the first
         // retained frame is at the next lap's start.

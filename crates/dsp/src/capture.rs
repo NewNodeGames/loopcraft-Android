@@ -31,12 +31,35 @@ pub fn resample(buf: &AudioBuffer, rate: u32) -> AudioBuffer {
     if rate == 0 || buf.sample_rate == 0 || rate == buf.sample_rate {
         return buf.clone();
     }
+    let frames = (buf.frames() as u64).saturating_mul(u64::from(rate)) / u64::from(buf.sample_rate);
+    resample_part(buf, 0, rate, 0..frames)
+}
+
+/// The input frames on either side of where an output frame lies that resampling from `from` to `to`
+/// reads (none when the rates are the same): see [`resample_part`].
+pub fn resample_reach(from: u32, to: u32) -> u64 {
+    if from == 0 || to == 0 || from == to {
+        return 0;
+    }
+    // Going down, the sinc is stretched to cut off at the new Nyquist rate.
+    (ZEROS / (f64::from(to) / f64::from(from)).min(1.0)).ceil() as u64
+}
+
+/// The output frames `frames` of a sound resampled to `rate`, from `buf`, which holds the sound's
+/// input frames from `first` on: the very frames [`resample`] makes of the whole sound, so long as
+/// `buf` holds every frame of it within [`resample_reach`] of where they lie (frames past the
+/// sound's ends are silence). A long sound is resampled so a piece at a time, from anywhere.
+pub fn resample_part(buf: &AudioBuffer, first: u64, rate: u32, frames: std::ops::Range<u64>) -> AudioBuffer {
+    let input = |c: &Vec<f32>, at: i64| usize::try_from(at - first as i64).ok().and_then(|at| c.get(at)).copied().unwrap_or(0.0);
+    if rate == 0 || buf.sample_rate == 0 || rate == buf.sample_rate {
+        let channel = |c: &Vec<f32>| frames.clone().map(|n| input(c, n as i64)).collect();
+        return AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels.iter().map(channel).collect() };
+    }
     let shared = gcd(buf.sample_rate, rate).max(1);
     // Output frame `n` lies at input frame `n * down / up`.
     let (up, down) = (u64::from(rate / shared), u64::from(buf.sample_rate / shared));
-    // Going down, the sinc is stretched to cut off at the new Nyquist rate.
     let cut = (up as f64 / down as f64).min(1.0);
-    let half = (ZEROS / cut).ceil() as i64;
+    let half = resample_reach(buf.sample_rate, rate) as i64;
     let tap = |x: f64| {
         let t = x * cut;
         if t.abs() >= ZEROS {
@@ -48,7 +71,6 @@ pub fn resample(buf: &AudioBuffer, rate: u32) -> AudioBuffer {
     // The taps of the input frames from `1 - half` to `half` around a frame `phase / up` past one.
     let row = |phase: u64| (1 - half..=half).map(|k| tap(phase as f64 / up as f64 - k as f64)).collect::<Vec<f32>>();
     let table: Vec<Vec<f32>> = if up <= MAX_PHASES { (0..up).map(row).collect() } else { Vec::new() };
-    let frames = (buf.frames() as u64).saturating_mul(up) / down;
     let channel = |c: &Vec<f32>| {
         let frame = |n: u64| {
             let (at, phase) = (n.saturating_mul(down) / up, n.saturating_mul(down) % up);
@@ -60,10 +82,10 @@ pub fn resample(buf: &AudioBuffer, rate: u32) -> AudioBuffer {
                     &made
                 }
             };
-            let first = at as i64 + 1 - half;
-            taps.iter().enumerate().filter_map(|(k, tap)| Some(c.get(usize::try_from(first + k as i64).ok()?)? * tap)).sum()
+            let from = at as i64 + 1 - half;
+            taps.iter().enumerate().map(|(k, tap)| input(c, from + k as i64) * tap).sum()
         };
-        (0..frames).map(frame).collect()
+        frames.clone().map(frame).collect()
     };
     AudioBuffer { sample_rate: rate, channels: buf.channels.iter().map(channel).collect() }
 }
@@ -175,5 +197,29 @@ mod tests {
         // Nothing to do, and nothing to do it to.
         let buf = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 7]] };
         assert!(resample(&buf, 48000) == buf && resample(&buf, 0) == buf && resample(&AudioBuffer::default(), 48000) == AudioBuffer::default());
+    }
+
+    /// A sound resampled a piece at a time, the pieces starting anywhere (not where an output frame
+    /// falls on an input frame), comes out as it does whole, at a simple ratio, an odd one and none.
+    #[test]
+    fn a_sound_resampled_in_pieces_is_the_sound_resampled_whole() {
+        let sound: Vec<f32> = (0..3000).map(|n| (n as f32 * 0.37).sin() * 0.5 + (n % 7) as f32 * 0.05).collect();
+        for (from, to) in [(96000, 44100), (44101, 32000), (48000, 48000)] {
+            let buf = AudioBuffer { sample_rate: from, channels: vec![sound.clone(); 2] };
+            let whole = resample(&buf, to);
+            let (reach, mut pieces) = (resample_reach(from, to), vec![Vec::new(); 2]);
+            let at = |n: u64| n * u64::from(from) / u64::from(to);
+            let mut n = 0;
+            while n < whole.frames() as u64 {
+                let end = (n + 777).min(whole.frames() as u64);
+                let (lo, hi) = (at(n).saturating_sub(reach), (at(end - 1) + reach + 1).min(3000));
+                let piece = AudioBuffer { sample_rate: from, channels: vec![sound[lo as usize..hi as usize].to_vec(); 2] };
+                for (all, made) in pieces.iter_mut().zip(resample_part(&piece, lo, to, n..end).channels) {
+                    all.extend(made);
+                }
+                n = end;
+            }
+            assert_eq!(pieces, whole.channels, "{from} to {to}");
+        }
     }
 }

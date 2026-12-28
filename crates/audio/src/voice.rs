@@ -198,6 +198,9 @@ struct Playhead {
     roam: f64,
     pace: f64,
     wobble: f32,
+    /// A sampler that plays only part of its file ([`Plugin::part`]): the channels read for the
+    /// left and the right, every read held to the frames of the region.
+    part: Option<(usize, usize)>,
 }
 
 /// The frame of `buf` at `pos`, through its four neighbours (a Catmull-Rom spline: third-order
@@ -264,6 +267,7 @@ impl Playhead {
         self.home = self.pos;
         self.roam = forwards * f64::from(p.get(sampler::RANDOM_START)) * (room - into).max(0.0);
         self.wobble = p.get(sampler::DETUNE);
+        self.part = p.part.map(|(first, count)| (usize::from(first), usize::from(first) + usize::from(count.clamp(1, 2)) - 1));
         let heeded = p.get(sampler::VEL_VOLUME);
         if heeded < 1.0 && struck > 0.0 {
             // The mixer takes the whole velocity: what is not to count is made up here.
@@ -284,7 +288,24 @@ impl Playhead {
 
     #[inline]
     fn read(&self, pos: f64) -> (f32, f32) {
-        if self.cubic { cubic(&self.buf, pos) } else { self.buf.frame_at(pos) }
+        let Some((left, right)) = self.part else {
+            return if self.cubic { cubic(&self.buf, pos) } else { self.buf.frame_at(pos) };
+        };
+        // Held to the region: a neighbour past either end of it is the frame at that end.
+        let (lo, hi) = (self.span.0.max(0.0).floor() as usize, (self.span.1.max(0.0).ceil() as usize).saturating_sub(1));
+        let i = pos.max(0.0) as usize;
+        let f = (pos - i as f64) as f32;
+        let at = |channel: usize| {
+            let Some(c) = self.buf.channels.get(channel) else { return 0.0 };
+            let s = |n: usize| c.get((i + n).saturating_sub(1).clamp(lo, hi.max(lo))).copied().unwrap_or(0.0);
+            let (before, a, b, after) = (s(0), s(1), s(2), s(3));
+            if !self.cubic {
+                return a + (b - a) * f;
+            }
+            let (c1, c2, c3) = (0.5 * (b - before), before - 2.5 * a + 2.0 * b - 0.5 * after, 0.5 * (after - before) + 1.5 * (a - b));
+            ((c3 * f + c2) * f + c1) * f + a
+        };
+        (at(left), at(right))
     }
 
     /// Turns the read head around for a clip that plays `len` output frames, `played` of which have
@@ -390,6 +411,7 @@ impl Playhead {
             roam: 0.0,
             pace: step,
             wobble: 0.0,
+            part: None,
         }
     }
 

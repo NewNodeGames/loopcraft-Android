@@ -18,7 +18,7 @@ mod soundfont;
 mod spectrum;
 mod stretch;
 
-pub use capture::{SWEEP_SECS, delay_of, resample, sweep};
+pub use capture::{SWEEP_SECS, delay_of, resample, resample_part, resample_reach, sweep};
 pub use convolve::{BLOCK, Convolver, Impulse};
 pub use fft::Fft;
 pub use slice::{Onset, Slicing, TEMPO_RANGE, onsets, tempo};

@@ -999,15 +999,36 @@ impl LoopcraftApp {
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
+                let input = recording::picked(audio.channels.len(), saved.input_channel as usize, saved.input_stereo);
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
-                let (start, take) = self.take_plan(pos, audio.sample_rate, waited);
-                self.session.commit_take(if waited { heard(audio) } else { audio }, start, &take)
+                let (start, mut take) = self.take_plan(pos, audio.sample_rate, waited);
+                take.input = input;
+                // (With no room on the disk for the take's own file, the project plays the one it was captured into.)
+                self.session.commit_captured_take(if waited { heard(audio) } else { audio }, start, &take, &mut file)
             });
             match committed {
-                Ok(_) => Ok(file.trouble().map(str::to_string)),
+                // (Where the take is kept is the file the playlist took; played from the one it was
+                // captured into, the notice says so, and what that leaves out.)
+                Ok(out) => Ok(match (file.trouble(), out["notice"].as_str()) {
+                    (Some(trouble), Some(notice)) => Some(format!("{trouble}. {notice}")),
+                    (Some(trouble), None) => Some(out["path"].as_str().map_or_else(|| trouble.to_string(), |path| format!("{trouble}, in {path}"))),
+                    (None, notice) => notice.map(str::to_string),
+                }),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
-                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep())),
-                Err(e) => Err(e.to_string()),
+                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
+                    // (What a full disk cut the take short to is told too.)
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
+                }
+                // Nor is what a full disk left of it let go when the playlist cannot take it (too
+                // short for the latency, or over before the punch region): it may be all there is.
+                // Nor one the project was to play as it was recorded: that file stays, said where.
+                Err(e) if (file.cut_short() || file.handed_over()) && file.frames() > 0 => {
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
+                }
+                // (A take the disk left empty is still told why.)
+                Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
             }
         });
         match kept {
@@ -4400,6 +4421,75 @@ mod tests {
         app.record_audio();
         assert_eq!(app.session.project.channels.len(), channels + 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a full disk left of a take is kept as a file when the playlist cannot take it (here,
+    /// it is all over before the punch region), and the message says why and where. Run in a child
+    /// process that may write no more than 512 bytes to a file, which stands in for the full disk.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_full_disk_left_of_a_take_the_playlist_refuses_is_kept_as_a_file() {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f 1; exec "$0" --exact tests::take_refused_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh").arg("-c").arg(script).arg(&exe).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run under a file size limit by what_a_full_disk_left_of_a_take_the_playlist_refuses_is_kept_as_a_file"]
+    fn take_refused_on_a_full_disk() {
+        let (mut app, dir) = app("take-refused");
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        app.session.execute("options.punch", &json!({"on": true})).unwrap();
+        app.session.execute("playlist.selectTime", &json!({"start": 96, "end": 192})).unwrap();
+        let clips = app.session.project.clips.len();
+        frame(&mut app, true);
+        frame(&mut app, true);
+        // The take's 480 frames still wait in memory: the disk fills as they are written at Stop.
+        frame(&mut app, false);
+        let status = app.status.clone();
+        let wav = status.rsplit_once("kept as it was recorded, in ").map(|(_, path)| std::fs::read(path).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.contains("File too large") && status.contains("What was recorded before that is kept"), "{status}");
+        assert_eq!(app.session.project.clips.len(), clips, "nothing is placed");
+        let kept = loopcraft_audiofile::decode(wav.unwrap_or_else(|| panic!("no file is kept: {status}")), Some("wav")).unwrap();
+        let frames = kept.frames();
+        assert!(frames > 0 && frames < 480, "{frames} frames");
+        assert_eq!(kept.channels[0], (0..frames).map(|i| i as f32 / 480.0).collect::<Vec<_>>(), "the file holds what reached the disk");
+    }
+
+    /// A take a full disk cut short that the playlist takes says where it is kept: the file the
+    /// playlist plays, not the one it was captured into. Run under the same file size limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in() {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f 1; exec "$0" --exact tests::take_placed_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh").arg("-c").arg(script).arg(&exe).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run under a file size limit by a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in"]
+    fn take_placed_on_a_full_disk() {
+        let (mut app, dir) = app("take-placed");
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        let clips = app.session.project.clips.len();
+        frame(&mut app, true);
+        frame(&mut app, true);
+        frame(&mut app, false);
+        let status = app.status.clone();
+        let named = status.rsplit_once(", in ").map(|(_, path)| path.to_string());
+        let sample = app.session.project.channels.last().map(|ch| ch.plugin.sample.clone());
+        let exists = named.as_ref().is_some_and(|path| std::path::Path::new(path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.contains("File too large") && status.contains("What was recorded before that is kept"), "{status}");
+        assert_eq!(app.session.project.clips.len(), clips + 1, "the take is placed: {status}");
+        assert!(exists && named == sample, "the status names the file the playlist plays: {status}, {sample:?}");
     }
 
     #[test]

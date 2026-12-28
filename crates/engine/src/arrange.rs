@@ -1390,11 +1390,13 @@ fn place_marker(project: &mut Project, mut marker: Marker, p: &Value, opening: b
     let at = marker.tick;
     if signature && at == 0 && !opening {
         (project.beats_per_bar, project.beat_unit) = (marker.numerator, marker.denominator);
+        // Every arrangement counts its bars from the project's own signature.
+        project.settle_every_signature();
     } else {
         project.markers.push(marker);
         project.markers.sort_by_key(|m| m.tick);
+        project.settle_signatures();
     }
-    project.settle_signatures();
     // The sorts are stable, so the marker pushed last is the last of its sort on its tick (a
     // signature marker may have settled onto it since).
     Ok(project.markers.iter().rposition(|m| m.tick == at && (m.kind == MarkerKind::Signature) == signature))
@@ -1685,7 +1687,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(beats) = num(p, "beats_per_bar") {
         project.beats_per_bar = beats.clamp(1.0, 32.0) as u32;
-        project.settle_signatures();
+        project.settle_every_signature();
     }
     Ok(json!({"title": project.title, "beats_per_bar": project.beats_per_bar}))
 }
@@ -3515,6 +3517,27 @@ mod tests {
         run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3}));
         assert_eq!(run(&mut s, "marker.set", json!({"marker": 0, "tick": 0})), json!({"marker": null}));
         assert_eq!((s.project.beats_per_bar, s.project.markers.len()), (3, 0));
+    }
+
+    #[test]
+    fn a_new_project_signature_settles_the_changes_of_every_arrangement() {
+        // Each way of changing the project's own signature, made while another arrangement is
+        // shown: the 7/8 change of arrangement B stays on a bar line, so the project saves as it
+        // plays and opens again unrepaired.
+        for (id, p) in [
+            ("pattern.timeSignature", json!({"numerator": 5, "denominator": 4})),
+            ("marker.signature", json!({"bar": 1, "numerator": 5, "denominator": 4})),
+            ("options.project", json!({"beats_per_bar": 5})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "arrangement.add", json!({"name": "B"}));
+            run(&mut s, "marker.signature", json!({"bar": 3, "numerator": 7, "denominator": 8}));
+            run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+            run(&mut s, id, p);
+            let mut reopened = (*s.project).clone();
+            assert_eq!(reopened.sanitise(), Vec::<String>::new(), "{id}");
+            assert!(reopened == *s.project, "{id}");
+        }
     }
 
     #[test]

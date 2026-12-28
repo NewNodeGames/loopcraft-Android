@@ -485,8 +485,8 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
   while automation is recorded it writes the channel's pitch curve, as a linked `controller.input` writes its target's,
   except on a hosted instrument, which is handed the wheel itself and gets no curve);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
-- `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host
-  does once a take is written. Left out, `insert` is the one the track is linked to
+- `record.import {path, tick?, track?, muted?, group?, insert?, start?, end?, channel?, channels?, len?}` places a file as a take, as a host
+  does once a take is written; `start` and `end` (fractions of the file, its sampler's region) and `len` (ticks) place part of it, and `channel` and `channels` (1 or 2) the inputs of it that play (given, no frame outside the region is read; channels the file does not have are refused). Left out, `insert` is the one the track is linked to
   (`playlist.track {track, insert}`, `null` unlinks); `null` keeps the channel's own. The engine's `Session::commit_take` takes the compensation in frames
   and reports it as `compensation` in its result.
 

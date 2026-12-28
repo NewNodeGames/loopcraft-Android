@@ -229,6 +229,18 @@ impl Project {
         });
         fixed + before - self.markers.len()
     }
+
+    /// [`Project::settle_signatures`] for every arrangement, not only the one shown: after an edit
+    /// to the base signature, which all of them count their bars from.
+    pub fn settle_every_signature(&mut self) -> usize {
+        let (current, mut fixed) = (self.arrangement, self.settle_signatures());
+        for i in (0..self.arrangements.len()).filter(|i| *i != current) {
+            self.swap_playlist(i);
+            fixed += self.settle_signatures();
+            self.swap_playlist(i);
+        }
+        fixed
+    }
 }
 
 #[cfg(test)]

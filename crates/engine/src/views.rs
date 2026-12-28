@@ -433,8 +433,8 @@ fn time_signature(s: &mut Session, p: &Value) -> Result<Value> {
     let (beats, unit) = signature(p, (0, s.project.beat_unit))?;
     let project = s.edit();
     (project.beats_per_bar, project.beat_unit) = (beats.clamp(1, 32), unit);
-    // The bars before each signature marker are other bars now.
-    project.settle_signatures();
+    // The bars before each signature marker are other bars now, in every arrangement.
+    project.settle_every_signature();
     Ok(json!({"numerator": project.beats_per_bar, "denominator": unit, "bar_ticks": project.bar_ticks()}))
 }
 

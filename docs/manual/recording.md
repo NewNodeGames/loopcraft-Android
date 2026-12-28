@@ -224,8 +224,17 @@ unfinished one goes; a cancelled take leaves nothing behind. A take is as long a
 back of a file at the output's rate, some 93 minutes at 48 kHz: there it stops, the hint bar says
 so and the take is kept. If the output comes back from an outage at a higher rate, a take that would
 be too long at it is kept at half that rate (or half again). If the disk fills while a take is recorded, what came before is kept and
-the hint bar says why. If there is no room to keep it as its own file, the unfinished one stays
-where it is and the hint bar says where.
+the hint bar says why. If there is no room to keep it as its own file, the project plays the
+unfinished one as it was recorded (each pass of a loop recording a clip of its own part of it); none
+of its audio is written again, and the hint bar says so, and where it is. Played that way, a take
+starts on a tick (up to a tick early with a negative recording offset), plays only the inputs you
+chose, and is not corrected for an output outage. An unfinished file over 2 GB (one of many inputs,
+recorded for a long time) is loaded too, also when the project is opened again, if it was recorded
+at any rate an input device runs at with no more than 64 inputs. One longer than
+LoopCraft loads from a file (over 268,435,456 frames: about 46 minutes at 96 kHz) is brought down to
+a lower rate as it is loaded, so it plays as long as it was recorded, at the same pitch, with less
+of its highest treble. Where the take cannot be placed at all, the unfinished one stays where it is
+and the hint bar says where.
 
 ## The score log
 

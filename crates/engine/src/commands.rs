@@ -835,7 +835,8 @@ fn channel_sample(s: &mut Session, p: &Value) -> Result<Value> {
     if !ch.plugin.kind.takes_sample() {
         return Err(Error::BadParam(format!("channel '{}' does not play a sample", ch.name)));
     }
-    ch.plugin.sample = path;
+    // (Another file plays as it comes: what part of the last one played is not this one's.)
+    (ch.plugin.sample, ch.plugin.part) = (path, None);
     Ok(json!({"warnings": s.load_samples()}))
 }
 

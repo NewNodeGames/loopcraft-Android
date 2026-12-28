@@ -136,12 +136,31 @@ const MAX_FILE_BYTES: u64 = 1 << 31;
 /// fits is read: a device (`CON`, `/dev/zero`), a pipe or a folder is an error, never a read
 /// that does not end or a buffer that does not fit.
 pub(crate) fn read_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
-    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
-    match std::fs::metadata(&path)? {
-        meta if !meta.is_file() => refuse("not a file"),
-        meta if meta.len() > MAX_FILE_BYTES => refuse("the file is too large to load"),
-        _ => std::fs::read(path),
+    if regular_file(&path)? > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file is too large to load"));
     }
+    std::fs::read(path)
+}
+
+/// The length of the regular file at `path`, told before it is opened: a device, a pipe or a folder
+/// is an error.
+pub(crate) fn regular_file(path: impl AsRef<std::path::Path>) -> std::io::Result<u64> {
+    match std::fs::metadata(path)? {
+        meta if meta.is_file() => Ok(meta.len()),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file")),
+    }
+}
+
+/// Decodes an audio file a project plays, with the cue markers a WAV holds. A capture the recorder
+/// wrote (a take played from it), more than [`read_file`] reads whole or a file decodes to, is read
+/// as it was written instead ([`recording::read_large_capture`]); any other file keeps those limits.
+pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<(AudioBuffer, Vec<usize>), String> {
+    if let Some(capture) = recording::read_large_capture(std::path::Path::new(path)) {
+        return capture.map(|buf| (buf, Vec::new()));
+    }
+    let bytes = read_file(path).map_err(|e| e.to_string())?;
+    let markers = loopcraft_audiofile::wav_markers(&bytes);
+    loopcraft_audiofile::decode(bytes, ext).map(|buf| (buf, markers)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -713,16 +732,14 @@ impl Session {
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                if font {
-                    loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
-                } else {
-                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
-                    let markers = loopcraft_audiofile::wav_markers(&bytes);
-                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
-                }
-                .map_err(|e| e.to_string())
-            });
+            let loaded = if font {
+                crate::read_file(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed)).map_err(|e| e.to_string()))
+            } else {
+                // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+                crate::read_audio(path, ext.as_deref()).map(|(buf, markers)| self.add_marked_sample(path, buf, markers))
+            };
             if let Err(e) = loaded {
                 problems.push(format!("{path}: {e}"));
             }

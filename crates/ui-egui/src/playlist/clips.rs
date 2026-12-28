@@ -74,13 +74,29 @@ struct Sample {
     channel: usize,
     revision: u64,
     buffer: Arc<AudioBuffer>,
+    /// What of it the clip plays, its channel drawn and its frames: all of the first channel, or
+    /// those of a sampler that plays only part of its file ([`loopcraft_project::Plugin::part`]).
+    part: (usize, std::ops::Range<usize>),
 }
 
 impl Sample {
     fn of(session: &loopcraft_engine::Session, project: &Project, id: u32) -> Option<Self> {
         let channel = project.channels.iter().position(|c| c.id == id)?;
-        let name = &project.channels.get(channel)?.plugin.sample;
-        Some(Self { channel, revision: session.sample_revision(name), buffer: Arc::clone(session.sample(name)?) })
+        let plugin = &project.channels.get(channel)?.plugin;
+        let buffer = Arc::clone(session.sample(&plugin.sample)?);
+        let frames = buffer.frames();
+        // (The frames its playhead is held to: those of its region.)
+        let part = plugin.part.map_or((0, 0..frames), |(first, _)| {
+            let (lo, hi) = sampler::regions(plugin).0;
+            let at = |x: f32, up: bool| ((if up { (x * frames as f32).ceil() } else { (x * frames as f32).floor() }) as usize).min(frames);
+            (usize::from(first), at(lo, false)..at(hi, true))
+        });
+        Some(Self { channel, revision: session.sample_revision(&plugin.sample), buffer, part })
+    }
+
+    /// The frames the clip plays of it.
+    fn frames(&self) -> usize {
+        self.part.1.len()
     }
 
     fn peaks(&self, ctx: &egui::Context, project: &Project, width: f32) -> Option<Arc<Vec<(f32, f32)>>> {
@@ -92,7 +108,7 @@ impl Sample {
         (name, columns).hash(&mut slot);
         let slot = slot.finish() % WAVE_SLOTS;
         let id = egui::Id::unique("playlist.waveform").with(slot);
-        Some(plots::kept_peaks(ctx, id, (name, self.revision), &self.buffer, columns))
+        Some(plots::kept_peaks(ctx, id, (name, self.revision), self.part.clone(), &self.buffer, columns))
     }
 }
 
@@ -140,7 +156,7 @@ impl ClipLaneData<'_> {
                     enabled: shown.enabled,
                     // The whole sample under an audio clip: the lane's trim and slip stop at it. How far a
                     // reversed one goes is up to its sampler ([`reversed_edit`]).
-                    source: shown.sample.as_ref().filter(|_| !clip.plays_backwards()).map(|sample| sample_range(project, clip, &sample.buffer)),
+                    source: shown.sample.as_ref().filter(|_| !clip.plays_backwards()).map(|sample| sample_range(project, clip, sample)),
                     handles: audio.then(|| {
                         let mut handles = ClipHandles::new(
                             gain_position(clip.audio.gain),
@@ -234,7 +250,7 @@ impl ClipLaneData<'_> {
     fn paint_audio(&self, cx: &ContentPainterCx<'_>, face: &ClipFace, index: usize, clip: &Clip, ppt: f32) {
         let picture = face.picture;
         if let Some(sample) = self.shown.iter().find(|shown| shown.index == index).and_then(|shown| shown.sample.as_ref()) {
-            let ticks = sample_ticks(self.project, clip, &sample.buffer);
+            let ticks = sample_ticks(self.project, clip, sample);
             // A reversed clip draws the sample as its sampler plays it: stretched, at its pitch, in
             // the order it plays it, and only what it plays (it can fall silent before its end).
             let channel = match clip.source {
@@ -1132,9 +1148,9 @@ fn bent(bend: f32) -> FadeCurve {
     }
 }
 
-/// The ticks of song `buf` takes as `clip` plays it.
-fn sample_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
-    let seconds = buf.frames() as f32 / buf.sample_rate.max(1) as f32;
+/// The ticks of song what `clip` plays of `sample` takes as it plays it.
+fn sample_ticks(project: &Project, clip: &Clip, sample: &Sample) -> f32 {
+    let seconds = sample.frames() as f32 / sample.buffer.sample_rate.max(1) as f32;
     let ticks = seconds * project.tempo * PPQ as f32 / 60.0 / clip.audio.speed() as f32;
     if ticks.is_finite() { ticks.max(0.0) } else { 0.0 }
 }
@@ -1162,7 +1178,8 @@ fn song_secs(project: &Project, tick: f64) -> f64 {
 /// [`reversed_window`] of `clip` as the sampler `p` plays it, from where its random start puts it:
 /// the part of its whole play that a trimmed one keeps.
 fn played_window(p: &loopcraft_project::Plugin, clip: &Clip, ticks: f32, rate: f32) -> Option<(f32, f32)> {
-    let (region, _) = sampler::regions(p);
+    // (A sampler that plays part of its file is drawn as that part alone: its region is all there is.)
+    let region = if p.part.is_some() { (0.0, 1.0) } else { sampler::regions(p).0 };
     let ahead = loopcraft_engine::clips::start_drawn(p) as f32 * (region.1 - region.0) * ticks;
     let whole = clip.untrimmed().from_clip();
     let (before, shown) = reversed_window(clip.offset as f32 + ahead, whole.len as f32, ticks, region, rate, p.get(sampler::REVERSE) >= 0.5)?;
@@ -1498,7 +1515,7 @@ mod reversed_tests {
             let sound = (0..19_200).map(|i| if (i as f32 / 19_200.0 - around).abs() < 0.02 { 0.5 } else { 0.0 }).collect();
             s.add_sample("ramp", AudioBuffer { sample_rate: 9600, channels: vec![sound] });
             let (looping, out) = (looping(&s), render(&s));
-            let peaks = crate::plots::peak_columns(s.sample("ramp").unwrap(), 1920);
+            let peaks = crate::plots::peak_columns(s.sample("ramp").unwrap(), (0, 0..19_200), 1920);
             let drawn = |tick: f32| crate::plots::heard_peak(&peaks, looping.at(f64::from(tick))?).map(|(_, high)| high * scale);
             let mut loud = 0;
             for tick in 200..570 {
@@ -1520,14 +1537,14 @@ mod reversed_tests {
         let sound = (0..1000).map(|i| if i >= 750 { 0.5 } else { 0.0 }).collect();
         let buf = AudioBuffer { sample_rate: 9600, channels: vec![sound] };
         for columns in [600, 999, 1000, 1700] {
-            let peaks = crate::plots::peak_columns(&buf, columns);
+            let peaks = crate::plots::peak_columns(&buf, (0, 0..1000), columns);
             assert_eq!(peaks.len(), columns);
             for (i, (_, high)) in peaks.iter().enumerate() {
                 let at = i as f32 / columns as f32;
                 assert!((*high > 0.0) == (at >= 0.75) || (at - 0.75).abs() < 0.003, "column {i} of {columns}: {high}");
             }
         }
-        assert!(crate::plots::peak_columns(&AudioBuffer { sample_rate: 9600, channels: vec![Vec::new()] }, 10).is_empty());
+        assert!(crate::plots::peak_columns(&AudioBuffer { sample_rate: 9600, channels: vec![Vec::new()] }, (0, 0..0), 10).is_empty());
     }
 
     #[test]
@@ -1723,8 +1740,8 @@ fn lead(clip: &Clip, ticks: f32) -> f32 {
 }
 
 /// The whole sample under `clip`, on the song's axis.
-fn sample_range(project: &Project, clip: &Clip, buf: &AudioBuffer) -> TimeRange {
-    let ticks = sample_ticks(project, clip, buf);
+fn sample_range(project: &Project, clip: &Clip, sample: &Sample) -> TimeRange {
+    let ticks = sample_ticks(project, clip, sample);
     let start = clip.start as f32 - lead(clip, ticks);
     TimeRange::from_bounds(grid::tick(start), grid::tick(start + ticks))
 }
@@ -1862,4 +1879,37 @@ fn playlist_waveforms_reuse_peaks_until_the_audio_or_resolution_changes() {
     let opened = read(session, 8.0);
     assert_ne!(opened, replaced);
     assert_ne!(opened, narrow);
+}
+
+/// Two loop passes played from one capture (a full disk): each clip draws its own pass, from the
+/// input the take was recorded from, not the start of the file's first channel.
+#[test]
+fn a_clip_that_plays_part_of_its_file_draws_that_part() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    session.view.browser = false;
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let ctx = rig.h.ctx.clone();
+    let s = &mut rig.h.state_mut().session;
+    // Input 1 silent, input 2 quiet in the first pass and loud in the second.
+    let second = [vec![0.25; 100], vec![0.75; 100]].concat();
+    s.add_sample("capture", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 200], second] });
+    for _ in 0..3 {
+        s.execute("channel.add", &json!({"kind":"sampler","sample":"capture"})).unwrap();
+    }
+    let n = s.project.channels.len();
+    for (ch, (from, to)) in Arc::make_mut(&mut s.project).channels[n - 2..].iter_mut().zip([(0.0, 0.5), (0.5, 1.0)]) {
+        ch.plugin.part = Some((1, 1));
+        assert!(ch.plugin.set(sampler::START, from) && ch.plugin.set(sampler::END, to));
+    }
+    let loudest = |i: usize| {
+        let sample = Sample::of(s, &s.project, s.project.channels[i].id).unwrap();
+        let peaks = sample.peaks(&ctx, &s.project, 16.0).unwrap();
+        (sample.frames(), peaks.iter().fold(0.0f32, |m, p| m.max(p.1)), peaks.iter().fold(1.0f32, |m, p| m.min(p.1)))
+    };
+    let (whole, first, last) = (loudest(n - 3), loudest(n - 2), loudest(n - 1));
+    assert_eq!(whole.1, 0.0, "a sampler that plays its file as it comes draws its first channel");
+    assert!(first.0 < whole.0 && last.0 < whole.0, "a pass draws only its own frames");
+    assert!(first.1 > 0.0 && first.1 < last.2, "the first pass draws its quiet input 2, all of the second its loud one");
 }

@@ -116,7 +116,7 @@ fn lock_of(copy: &Path) -> PathBuf {
 }
 
 /// The lock on `copy`, `None` when another running session holds it, or why there is none. A file
-/// system without locks gives one that holds nothing, as before there were locks.
+/// system that cannot lock gives one that holds nothing: the copy is written all the same.
 /// shortcut: lock files stay when their copy goes (removing one could leave two sessions each
 /// holding a lock on a file of the same name); there are as many as windows were open at once.
 fn hold(copy: &Path) -> std::io::Result<Option<std::fs::File>> {
@@ -124,8 +124,7 @@ fn hold(copy: &Path) -> std::io::Result<Option<std::fs::File>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => Ok(Some(file)),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
+        Err(std::fs::TryLockError::Error(_)) => Ok(Some(file)),
     }
 }
 

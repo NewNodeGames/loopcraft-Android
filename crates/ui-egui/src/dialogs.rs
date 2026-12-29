@@ -282,12 +282,14 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
     if std::mem::take(&mut app.pending.leaving) {
         return CloseDecision::Close;
     }
+    let mut unapplied = false;
     if !app.session.jobs.busy() {
         // What a take has captured is in the project, and so unsaved work, only once it ends.
         app.end_take();
+        // So are the audio editor's edits, once applied as closing it applies them (not while an
+        // effect renders on them: File ▸ Exit applies them once the renders are answered).
+        unapplied = app.end_edits();
     }
-    // So are the audio editor's edits, once applied as closing it applies them.
-    let unapplied = app.end_edits();
     if app.session.dirty || unapplied || app.session.jobs.busy() {
         app.invoke("file.exit");
         return CloseDecision::Hold;
@@ -403,12 +405,16 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             (Some(CloseAnswer::Save), Some((id, params))) => {
                 // What the save says, and only that, is in the hint bar once it has run.
                 app.status.clear();
-                app.invoke("file.save");
-                // A save that asks for its path goes on once the pick has saved; a failed save stays put.
-                if app.session.dirty {
-                    app.pending.after_save = Some((id, params));
-                } else {
-                    after_saved(app, &id, params);
+                // Edits the guard could not apply are tried again; still in the editor, a save
+                // would not keep them, so the command waits and the error stays in the hint bar.
+                if !app.end_edits() {
+                    app.invoke("file.save");
+                    // A save that asks for its path goes on once the pick has saved; a failed save stays put.
+                    if app.session.dirty {
+                        app.pending.after_save = Some((id, params));
+                    } else {
+                        after_saved(app, &id, params);
+                    }
                 }
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {

@@ -4551,6 +4551,55 @@ mod tests {
     }
 
     #[test]
+    fn edits_under_a_render_or_that_cannot_be_written_are_kept_in_the_editor() {
+        use crate::tests_journeys::{start, write_tone};
+        let (mut rig, dir) = start("editor-edits-kept", |_| {});
+        let tone = dir.join("tone.wav");
+        write_tone(&tone, 0.2);
+        let song = dir.join("song.loopproj").to_string_lossy().into_owned();
+        let i = rig.run("channel.add", json!({"kind": "sampler", "sample": tone.to_str().unwrap()}))["channel"].clone();
+        rig.run("file.save", json!({"path": song}));
+        rig.run("audio.edit", json!({"channel": i}));
+        rig.run("audio.op", json!({"op": "delete", "from": 0, "to": 2000}));
+        let played = |rig: &rig::Rig| rig.app().session.project.channels[i.as_u64().unwrap() as usize].plugin.sample.clone();
+
+        // An effect rendering on the edits: closing asks about the render and leaves the edits
+        // alone, so the effect is placed when it is done.
+        rig.h.state_mut().exec("audio.op", json!({"op": "effect", "kind": "reverb", "background": true, "from": 0, "to": 2000}));
+        let held = matches!(dialogs::close_requested(rig.h.state_mut()), craft::ui::shell::embed::CloseDecision::Hold);
+        let app = rig.app();
+        assert!(app.session.jobs.busy(), "{:?}", app.session.jobs.finished);
+        assert!(held && app.session.editor_pending() && !played(&rig).contains("tone edit "), "{held} {}", played(&rig));
+        rig.frames(2);
+        rig.click("confirm.keepworking");
+        let app = rig.h.state_mut();
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        assert!(app.session.jobs.finished.last().is_some_and(|done| done.result.is_ok()), "{:?}", app.session.jobs.finished);
+        assert_eq!(app.session.view.audio_editor.edits.last().map(String::as_str), Some("Effect: Reverb"));
+
+        // Edits that cannot be written (a file where the recordings folder goes): Save neither
+        // saves without them nor asks again, and the error stays in the hint bar.
+        std::fs::write(dir.join("recordings"), b"").unwrap();
+        rig.h.state_mut().invoke_with("file.new", json!({}));
+        rig.frames(2);
+        assert!(rig.has("confirm.save") && rig.app().session.editor_pending());
+        rig.click("confirm.save");
+        rig.frames(2);
+        let app = rig.app();
+        assert!(!rig.has("confirm.save") && app.session.editor_pending() && app.session.path.as_deref() == Some(song.as_str()), "{}", app.status);
+        assert!(app.status.contains("recordings"), "{}", app.status);
+        // Don't Save still lets them go.
+        rig.h.state_mut().invoke_with("file.new", json!({}));
+        rig.frames(2);
+        rig.click("confirm.dontSave");
+        let app = rig.app();
+        assert!(app.session.path.is_none() && !app.session.editor_pending(), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_dropped_soundfont_gets_its_player_and_a_dropped_project_asks_about_unsaved_work() {
         let dir = rig::sandbox("drops");
         // `file.save` writes into a folder that is there; the sandbox is only a name.

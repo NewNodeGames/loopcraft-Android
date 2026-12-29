@@ -1580,8 +1580,41 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     }
     made.notes = notes.iter().map(|(_, notes)| notes.len()).sum();
     let end = notes.iter().flat_map(|(_, notes)| notes).map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0).min(MAX_TICK);
+
+    // The markers and signature changes first: bars are counted by the song's signatures.
+    r.lost("markers past the most one import adds", marks.len().saturating_sub(MAX_MARKERS));
+    made.markers = marks.len().min(MAX_MARKERS);
+    project.markers.extend(marks.into_iter().take(MAX_MARKERS).map(|m| Marker { tick: later(m.tick), ..m }));
+    project.markers.sort_by_key(|m| m.tick);
+    // A change the file makes off the bar line counts from the next one.
+    project.settle_signatures();
     let bar = project.bar_ticks().max(1);
-    let whole = |ticks: u32| ticks.div_ceil(bar).max(1).saturating_mul(bar);
+    let bars = project.bars();
+    // The song's tick `n` bars on from the bar `tick` is in: bars are counted from `origin`, and
+    // from each signature change after it, in the bar length in force there.
+    let bars_on = |origin: u32, mut tick: u32, mut n: u32| loop {
+        let section = bars.at(tick);
+        let (from, len) = (section.tick.max(origin), section.len.max(1));
+        let line = from.saturating_add((tick.saturating_sub(from) / len).saturating_mul(len));
+        let ahead = line.saturating_add(n.saturating_mul(len)).min(MAX_TICK);
+        match bars.sections().map(|s| s.tick).find(|change| *change > tick && *change < ahead) {
+            Some(change) => {
+                n = n.saturating_sub((change - line).div_ceil(len));
+                tick = change;
+                if n == 0 {
+                    break change;
+                }
+            }
+            None => break ahead,
+        }
+    };
+    // From `origin` to the first bar line counted from it at or after `ticks` on: a bar at least.
+    let whole_from = |origin: u32, ticks: u32| {
+        let tick = origin.saturating_add(ticks).min(MAX_TICK);
+        let up = if bars_on(origin, tick, 0) < tick { bars_on(origin, tick, 1) } else { tick };
+        up.max(bars_on(origin, origin, 1)).saturating_sub(origin)
+    };
+    let whole = |ticks: u32| whole_from(at, ticks);
     // A curve of steps, as a file's changes are, in a clip `length` long (given its last point)
     // from where the file lands, on a playlist track that plays it and is free there
     // ([`playing_track`]); false when no track takes it.
@@ -1598,10 +1631,15 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     };
 
     // Where the patterns start, and what each is called.
-    let span = o.bars.saturating_mul(bar);
     let mut bounds: Vec<(u32, Option<&str>)> = match o.patterns {
         Patterns::One => Vec::new(),
-        Patterns::PerBars => (1..end.div_ceil(span)).take(MAX_SLICES).map(|i| (i * span, None)).collect(),
+        Patterns::PerBars => std::iter::successors(Some(at), |tick| Some(bars_on(at, *tick, o.bars.max(1))).filter(|next| next > tick))
+            .skip(1)
+            .map(|tick| tick - at)
+            .take_while(|tick| *tick < end)
+            .take(MAX_SLICES)
+            .map(|tick| (tick, None))
+            .collect(),
         Patterns::ByMarkers => smf.markers.iter().filter(|m| m.tick > 0 && m.tick < end).take(MAX_SLICES).map(|m| (m.tick, Some(m.name.as_str()))).collect(),
     };
     bounds.dedup_by_key(|(tick, _)| *tick);
@@ -1630,7 +1668,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     let mut arranged = 0;
     for (i, notes) in slices.into_iter().enumerate().filter(|(_, notes)| !notes.is_empty()) {
         let Some((from, named)) = bounds.get(i).copied() else { continue };
-        let to = bounds.get(i + 1).map_or_else(|| from.saturating_add(whole(end.saturating_sub(from))), |(to, _)| *to);
+        let to = bounds.get(i + 1).map_or_else(|| from.saturating_add(whole_from(later(from), end.saturating_sub(from))), |(to, _)| *to);
         arranged = arranged.max(to);
         // A stretch that holds the notes of an earlier one plays that one's pattern again.
         let same = made.patterns.iter().copied().find(|p| project.patterns.get(*p).is_some_and(|pattern| pattern.notes == notes));
@@ -1693,13 +1731,6 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
             r.lost("controller changes with no playlist track to play them on", changes);
         }
     }
-
-    r.lost("markers past the most one import adds", marks.len().saturating_sub(MAX_MARKERS));
-    made.markers = marks.len().min(MAX_MARKERS);
-    project.markers.extend(marks.into_iter().take(MAX_MARKERS).map(|m| Marker { tick: later(m.tick), ..m }));
-    project.markers.sort_by_key(|m| m.tick);
-    // A change the file makes off the bar line counts from the next one.
-    project.settle_signatures();
     made
 }
 

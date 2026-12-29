@@ -223,7 +223,7 @@ fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() 
         clips,
         [
             (0, 0, 864, ClipSource::Pattern { index: 0 }),
-            (1, 0, 2016, ClipSource::Automation { index: 0 }),
+            (1, 0, 1920, ClipSource::Automation { index: 0 }),
             (2, 0, 864, ClipSource::Automation { index: 1 }),
             (3, 0, 864, ClipSource::Automation { index: 2 })
         ]
@@ -1224,6 +1224,43 @@ fn notes_are_cut_into_patterns_by_bars_or_markers_and_placed_where_asked() {
         p["path"] = json!(path);
         assert!(s.execute("file.importMidi", &p).is_err(), "{bad}");
     }
+    sound(&s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn patterns_of_so_many_bars_follow_the_file_s_signature_changes() {
+    let dir = folder("bars-by-signature");
+    // Two bars of 4/4, then eight of 3/4 that play the same riff each bar.
+    let riff = |at: u32| [note(at, 48, 60, 100, 0), note(at + 96, 48, 64, 100, 0), note(at + 192, 48, 67, 100, 0)];
+    let file = Smf {
+        time_signatures: vec![TimeSignature { tick: 0, beats: 4, unit: 4 }, TimeSignature { tick: 768, beats: 3, unit: 4 }],
+        tracks: vec![Track {
+            name: "Waltz".into(),
+            notes: [vec![note(0, 384, 48, 100, 0), note(384, 384, 50, 100, 0)], (0..8).flat_map(|bar| riff(768 + bar * 288)).collect()].concat(),
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "waltz.mid", &file);
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "patterns": "perBars(2)"}));
+    let bars = s.project.bars();
+    let clips: Vec<_> = s.project.clips.iter().map(|c| (bars.locate(c.start), bars.locate(c.start + c.len), c.source.clone())).collect();
+    // Each clip starts and ends on a bar line, two bars apart; the 3/4 stretches are alike and play one pattern.
+    let (first, waltz) = (ClipSource::Pattern { index: 0 }, ClipSource::Pattern { index: 1 });
+    let expected: Vec<_> = [(0, first)].into_iter().chain((1..5).map(|i| (i * 2, waltz.clone()))).map(|(bar, p)| ((bar, 0, 0), (bar + 2, 0, 0), p)).collect();
+    assert_eq!(clips, expected);
+    assert_eq!(s.project.patterns.len(), 2);
+
+    // Added at bar 2 of a 4/4 project, the bars are counted from there in the same way.
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": path, "patterns": "perBars(4)", "tick": 384, "tempo": false}));
+    let bars = s.project.bars();
+    let clips: Vec<_> = s.project.clips.iter().map(|c| (bars.locate(c.start), bars.locate(c.start + c.len))).collect();
+    assert_eq!(clips, [((1, 0, 0), (5, 0, 0)), ((5, 0, 0), (9, 0, 0)), ((9, 0, 0), (11, 0, 0))]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.project.clips.is_empty() && s.project.markers.is_empty(), "one step undoes the import");
     sound(&s);
     std::fs::remove_dir_all(&dir).unwrap();
 }

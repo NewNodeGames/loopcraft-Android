@@ -253,7 +253,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.updates.tick(ui.ctx());
-        let can_start = !app.session.dirty && !app.session.jobs.busy() && !app.transport.playing;
+        let can_start = !app.session.dirty && !app.session.editor_pending() && !app.session.jobs.busy() && !app.transport.playing;
         match app.updates.run(&mut app.dialogs, can_start) {
             craft::update::updater::Action::Close => close_window(app, ui.ctx()),
             craft::update::updater::Action::OpenUrl(url) => request_open(ui.ctx(), OpenRequest::url(url, true)),
@@ -286,7 +286,9 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         // What a take has captured is in the project, and so unsaved work, only once it ends.
         app.end_take();
     }
-    if app.session.dirty || app.session.jobs.busy() {
+    // So are the audio editor's edits, once applied as closing it applies them.
+    let unapplied = app.end_edits();
+    if app.session.dirty || unapplied || app.session.jobs.busy() {
         app.invoke("file.exit");
         return CloseDecision::Hold;
     }

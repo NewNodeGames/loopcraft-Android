@@ -992,6 +992,16 @@ impl LoopcraftApp {
         states
     }
 
+    /// Applies the audio editor's edits, as closing the editor does: they belong to the project
+    /// that is about to go, and so become unsaved work to ask about. True when edits that could
+    /// not be applied are still in the editor, which is unsaved work too.
+    fn end_edits(&mut self) -> bool {
+        if self.session.editor_pending() {
+            self.exec("audio.commit", json!({}));
+        }
+        self.session.editor_pending()
+    }
+
     /// Ends the take and keeps what it captured in the playlist: the channels the input
     /// settings pick, moved earlier by the round trip ([`recording`]).
     fn end_take(&mut self) {
@@ -1242,11 +1252,12 @@ impl LoopcraftApp {
             dialogs::ask_jobs(self, id, params);
             return;
         }
-        if discards {
-            // A take in progress belongs to the project that is about to go.
+        // A take in progress and the audio editor's edits belong to the project that is about to go.
+        let unapplied = discards && {
             self.end_take();
-        }
-        if discards && self.session.dirty && !confirmed {
+            self.end_edits()
+        };
+        if discards && (self.session.dirty || unapplied) && !confirmed {
             dialogs::ask_unsaved(self, id, params);
             return;
         }
@@ -4507,6 +4518,36 @@ mod tests {
         assert!(app.take.is_none() && app.session.project.clips.len() == 1 && app.session.dirty);
         assert_eq!(app.session.project.channels.last().unwrap().name, "Take 1");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edits_in_the_audio_editor_are_applied_and_asked_about_before_the_project_goes() {
+        let dir = rig::sandbox("editor-edits-closed");
+        let _ = std::fs::create_dir_all(&dir);
+        let tone = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![(0..4410).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()] };
+        let sample = dir.join("tone.wav").to_string_lossy().into_owned();
+        std::fs::write(&sample, loopcraft_audiofile::encode_wav(&tone, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+        let song = dir.join("song.loopproj").to_string_lossy().into_owned();
+        // Closing the window, and each command that puts another project in its place.
+        for way in ["close", "file.new", "file.open"] {
+            let mut app = LoopcraftApp::new(Session::default());
+            let i = app.session.execute("channel.add", &json!({"kind": "sampler", "sample": sample})).unwrap()["channel"].clone();
+            app.session.execute("file.save", &json!({"path": song})).unwrap();
+            app.session.execute("audio.edit", &json!({"channel": i})).unwrap();
+            app.session.execute("audio.op", &json!({"op": "delete", "from": 0, "to": 2205})).unwrap();
+            assert!(app.session.editor_pending() && !app.session.dirty);
+            if way == "close" {
+                let held = matches!(dialogs::close_requested(&mut app), craft::ui::shell::embed::CloseDecision::Hold);
+                assert!(held && app.dialogs.shows_modal(), "the window waits for an answer");
+            } else {
+                app.invoke_with(way, json!({"path": song}));
+                assert!(app.dialogs.shows_modal(), "{way}: asks first");
+            }
+            let index = i.as_u64().unwrap() as usize;
+            let played = app.session.project.channels[index].plugin.sample.clone();
+            assert!(played.contains("tone edit ") && app.session.dirty && !app.session.editor_pending(), "{way}: {played}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

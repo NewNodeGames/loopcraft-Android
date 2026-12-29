@@ -20,18 +20,37 @@ pub const COMMANDS: &[Command] = &[
         let path = s.recovery_copy();
         let project = path.as_deref().and_then(read).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
         // The copy being recovered stays on disk, even when this session wrote it.
+        let own = path.is_some() && s.copy == path;
+        let lock = if own { s.copy_lock.take() } else { None };
         (s.autosaved, s.copy) = (None, None);
         let warnings = s.replace_project(project, None);
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
         s.dirty = true;
-        (s.autosaved, s.copy) = (Some(s.revision), path);
+        // It becomes this session's copy, unless another running session took it first (then this
+        // one writes a copy of its own) or its lock cannot be had (then it is adopted as before).
+        let adopted = if own {
+            Some(lock)
+        } else {
+            match path.as_deref().map(hold) {
+                Some(Ok(None)) => None,
+                held => Some(held.and_then(std::io::Result::ok).flatten()),
+            }
+        };
+        if let Some(lock) = adopted {
+            (s.autosaved, s.copy, s.copy_lock) = (Some(s.revision), path, lock);
+        }
         Ok(json!({"warnings": warnings}))
     })),
     cmd("file.discardRecovery", "Discard recovered work", "", "", "", |s, _| {
         if let Some(path) = s.recovery_copy() {
             // This session's next copy finds itself a name again: another may have taken this one.
-            s.copy.take_if(|copy| *copy == path);
-            remove(&path);
+            if s.copy.as_ref() == Some(&path) {
+                (s.copy, s.copy_lock) = (None, None);
+                remove(&path);
+            } else if !is_live(&path) {
+                // Another running session's copy is not work left behind: it stays.
+                remove(&path);
+            }
         }
         Ok(Value::Null)
     }),
@@ -78,17 +97,43 @@ fn read(path: &Path) -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path).ok()?).ok()
 }
 
-/// The newest recovery copy that can be read.
-fn newest() -> Option<(PathBuf, Project)> {
+/// The newest recovery copy that can be read, of a session still running too unless `left`.
+fn newest(left: bool) -> Option<(PathBuf, Project)> {
     let files = std::fs::read_dir(data_dir()?).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy));
     let mut copies: Vec<_> = files.map(|file| (file.metadata().and_then(|m| m.modified()).ok(), file.path())).collect();
     copies.sort();
-    copies.into_iter().rev().find_map(|(_, path)| read(&path).map(|project| (path, project)))
+    copies.into_iter().rev().filter(|(_, path)| !left || !is_live(path)).find_map(|(_, path)| read(&path).map(|project| (path, project)))
 }
 
-/// The project left behind by a session that did not end cleanly, if any: the newest.
+/// The newest recovery copy on disk, whether its session ended badly or is still running.
 pub fn recovery() -> Option<Project> {
-    Some(newest()?.1)
+    Some(newest(false)?.1)
+}
+
+/// The file whose lock a running session holds while `copy` is its own.
+fn lock_of(copy: &Path) -> PathBuf {
+    copy.with_extension("lock")
+}
+
+/// The lock on `copy`, `None` when another running session holds it, or why there is none. A file
+/// system without locks gives one that holds nothing, as before there were locks.
+/// shortcut: lock files stay when their copy goes (removing one could leave two sessions each
+/// holding a lock on a file of the same name); there are as many as windows were open at once.
+fn hold(copy: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(lock_of(copy))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => Ok(Some(file)),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether a running session holds the lock on `copy` (this one included): its work was not left
+/// behind.
+fn is_live(copy: &Path) -> bool {
+    let Ok(file) = std::fs::File::options().write(true).open(lock_of(copy)) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 fn remove(path: &Path) {
@@ -96,13 +141,19 @@ fn remove(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Takes the first free name in `dir` for a copy, so that no other session writes over it.
-fn claim(dir: &Path) -> std::io::Result<PathBuf> {
+/// Takes the first free name in `dir` for a copy, so that no other session writes over it, with
+/// the lock that says it is this running session's.
+fn claim(dir: &Path) -> std::io::Result<(PathBuf, Option<std::fs::File>)> {
     let mut n = 1;
     loop {
         let path = dir.join(name(n));
+        // A name whose lock another session holds is taken, whether or not its copy is there yet.
+        let Some(lock) = hold(&path)? else {
+            n += 1;
+            continue;
+        };
         match std::fs::File::create_new(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => return Ok((path, Some(lock))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
         }
@@ -114,7 +165,8 @@ impl Session {
     /// system keeps no time for it, or the clock is behind that time. `file.recover` and
     /// `file.discardRecovery` go on to act on this copy, whatever other sessions write meanwhile.
     pub fn offer_recovery(&mut self) -> Option<(Project, Duration)> {
-        let (path, project) = newest()?;
+        // A copy another window is still keeping is not work left behind.
+        let (path, project) = newest(true)?;
         let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.offered = Some(path);
         // The clock is read only once the file has a time, so a target without files never reads it.
@@ -123,7 +175,7 @@ impl Session {
 
     /// The copy a recovery command is about: the one offered, then this session's own, then the newest.
     fn recovery_copy(&mut self) -> Option<PathBuf> {
-        self.offered.take().or_else(|| self.copy.clone()).or_else(|| Some(newest()?.0))
+        self.offered.take().or_else(|| self.copy.clone()).or_else(|| Some(newest(true)?.0))
     }
 
     /// Removes this session's recovery copy, if it wrote or adopted one (after a save, on a clean
@@ -133,6 +185,8 @@ impl Session {
         if let Some(path) = self.copy.take() {
             remove(&path);
         }
+        // Let go only once the copy is gone: no other session takes it for work left behind.
+        self.copy_lock = None;
     }
 
     /// Writes the recovery copy if the project has unsaved changes it doesn't hold yet. Hosts
@@ -146,7 +200,11 @@ impl Session {
         std::fs::create_dir_all(&dir).map_err(io)?;
         let path = match &self.copy {
             Some(path) => path.clone(),
-            None => self.copy.insert(claim(&dir).map_err(io)?).clone(),
+            None => {
+                let (path, lock) = claim(&dir).map_err(io)?;
+                self.copy_lock = lock;
+                self.copy.insert(path).clone()
+            }
         };
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         // (Save says which plugin's state is too large to keep: a copy made on a timer does not.)
@@ -187,7 +245,8 @@ mod tests {
         s.execute("channel.step", &json!({"step": 3})).unwrap();
         assert!(s.autosave().unwrap());
 
-        // The process "crashes": a new session finds the copy.
+        // The process crashes: a new session finds the copy.
+        drop(s);
         let mut next = Session::default();
         assert_eq!(recovery().unwrap().tempo, 99.0);
         next.execute("file.recover", &json!({})).unwrap();
@@ -197,6 +256,7 @@ mod tests {
         let saved = dir.join("kept");
         next.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
         assert!(recovery().is_none());
+        let mut s = Session::default();
         s.execute("transport.tempo", &json!({"bpm": 98})).unwrap();
         s.autosave().unwrap();
         s.execute("file.discardRecovery", &json!({})).unwrap();

@@ -505,6 +505,8 @@ pub struct Session {
     /// The recovery copy this session wrote or adopted, and the one it offered that waits for an answer.
     pub(crate) copy: Option<std::path::PathBuf>,
     pub(crate) offered: Option<std::path::PathBuf>,
+    /// The lock that tells other sessions `copy` is this running session's, not work left behind.
+    pub(crate) copy_lock: Option<std::fs::File>,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -592,6 +594,7 @@ impl Session {
             autosaved: None,
             copy: None,
             offered: None,
+            copy_lock: None,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),

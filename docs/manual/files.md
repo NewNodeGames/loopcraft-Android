@@ -253,7 +253,8 @@ option get none.
 
 A MIDI export takes the range (full song or pattern), **As heard** and **One track** from the
 dialog, and nothing else of it. The song is the playlist as it plays: each pattern clip gives the
-notes that start inside it, once, where it lies; muted clips and muted tracks give nothing.
+notes that start inside it, once, where it lies; muted clips and muted tracks give nothing. An
+end marker ends the file's notes as it ends playback: a note held across it stops there.
 
 | In the project | In the file |
 |---|---|

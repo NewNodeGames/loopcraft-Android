@@ -109,6 +109,32 @@ fn reversed_hold_exports_the_tempo_inside_the_stretch() {
 }
 
 #[test]
+fn the_song_ends_at_its_end_marker_in_a_midi_file_as_it_does_in_audio() {
+    let mut s = Session::default();
+    for (start, len) in [(0, 96), (384, 768), (1536, 96)] {
+        run(&mut s, "note.add", json!({"channel": 0, "start": start, "key": 60, "len": len}));
+    }
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0, "len": 1920}));
+    // A second placement that starts past the end is never heard.
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 1, "start": 2304, "len": 384}));
+    run(&mut s, "marker.add", json!({"tick": 768, "kind": "end"}));
+    assert_eq!(s.project.song_len(), 768);
+    let dir = folder("end-marker");
+    for expand in [false, true] {
+        let path = dir.join(format!("end-{expand}.mid"));
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": "song", "expand": expand}));
+        let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+        let notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.len))).collect();
+        assert_eq!(notes, [(0, 96), (384, 384)], "as heard: {expand}");
+    }
+    // A pattern has no end marker: it keeps every note.
+    let path = dir.join("pattern.mid");
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(smf.tracks.iter().map(|t| t.notes.len()).sum::<usize>(), 3);
+}
+
+#[test]
 fn reversed_pulse_exports_each_tempo_change() {
     let mut s = Session::default();
     run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 50.0 / 512.0], [24, 170.0 / 512.0]]}));

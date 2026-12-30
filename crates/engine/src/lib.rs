@@ -425,7 +425,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
     (both || *patterns != b.patterns, both || *mixer != b.mixer || !loopcraft_project::same_effects(a, b))
 }
 
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>);
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>);
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
@@ -440,7 +440,7 @@ pub struct Session {
     undo: Vec<HistoryStep>,
     redo: Vec<HistoryStep>,
     /// Session-only pattern identities, shared with history until the pattern order changes.
-    pattern_ids: Arc<Vec<u64>>,
+    pattern_ids: Arc<patterns::PatternIds>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
     /// move) or by an undo or redo of such a step. A command or script that changed it is one.
     pub(crate) track_edits: u64,

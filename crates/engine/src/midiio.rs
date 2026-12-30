@@ -1981,6 +1981,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
     // A written note's chord is looked up among the notes that start with it, as playback does.
     let onsets = channel::Onsets::of(project);
+    let end = project.end_marker().filter(|_| song);
     for &(index, from, to, shift, clip) in &spans {
         let resume = clip.is_some_and(|c| resumes && c.offset > 0);
         let Some(pattern) = project.patterns.get(index) else { continue };
@@ -2098,9 +2099,17 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                     let (Some(out), Some(owner), Some(on)) = (notes.get_mut(e.channel), project.channels.get(e.channel), midi_channels.get(e.channel)) else {
                         continue;
                     };
+                    let start = (shift as f64 + at + e.at).round().clamp(0.0, f64::from(MAX_TICK)) as u32;
+                    let len = e.len.round().clamp(1.0, f64::from(MAX_TICK)) as u32;
+                    // Playback stops at the song's end marker: what lies past it is never heard.
+                    let len = match end {
+                        Some(end) if start >= end => continue,
+                        Some(end) => len.min(end - start),
+                        None => len,
+                    };
                     out.push(midi::Note {
-                        start: (shift as f64 + at + e.at).round().clamp(0.0, f64::from(MAX_TICK)) as u32,
-                        len: e.len.round().clamp(1.0, f64::from(MAX_TICK)) as u32,
+                        start,
+                        len,
                         key: if score { e.key } else { file_key(&owner.plugin, e.key) },
                         vel: (e.vel * 127.0).round().clamp(1.0, 127.0) as u8,
                         channel: *on,

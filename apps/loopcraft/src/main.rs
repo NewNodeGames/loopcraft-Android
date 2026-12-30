@@ -18,6 +18,7 @@ mod audio_in;
 mod audio_out;
 mod build_channel;
 mod build_flavor;
+mod gpu_limits;
 mod launch_profile;
 #[cfg(any(test, not(target_os = "freebsd")))]
 mod midi_in;
@@ -208,6 +209,13 @@ fn main() -> eframe::Result {
         // `Device(Lost)`. Disable it by default on macOS unless overridden via
         // `WGPU_VALIDATION_INDIRECT_CALL`.
         setup.instance_descriptor.flags.remove(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    if cfg!(target_os = "linux")
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+    {
+        // Lower any requested limit that exceeds the adapter's so GPUs below eframe's fixed
+        // defaults (such as Raspberry Pi 5 V3D) still open a device (#697).
+        gpu_limits::keep_within_adapter(setup);
     }
     if let Some(root) = launch.profile.root() {
         options.persistence_path = Some(root.join("egui-state"));

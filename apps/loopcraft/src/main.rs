@@ -181,7 +181,8 @@ fn main() -> eframe::Result {
 
     use craft::window::policy::{self, Backend, Frame, TitleBarPref};
     let pref = if custom_chrome() { TitleBarPref::Integrated } else { TitleBarPref::System };
-    let mut frame = policy::decide_for(craft::window::Prefix::new("LOOPCRAFT"), Backend::from_env(), pref);
+    let backend = Backend::from_env();
+    let mut frame = policy::decide_for(craft::window::Prefix::new("LOOPCRAFT"), backend, pref);
     // This host keeps the system title bar and traffic lights on macOS.
     if cfg!(target_os = "macos") {
         frame.frame = Frame::Native;
@@ -235,7 +236,7 @@ fn main() -> eframe::Result {
                 let ctx = cc.egui_ctx.clone();
                 loopcraft_ui_egui::SystemReader::start(move || ctx.request_repaint())
             };
-            let mut app = LoopcraftApp::new(session).install_framed(cc, system, frame)?.with_recovery();
+            let mut app = LoopcraftApp::new(session).install_framed(cc, system, backend, frame)?.with_recovery();
             app.show_warnings(&opened);
             let (wake_in, wake_out) = (wake.clone(), wake.clone());
             app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_clock(clock).with_waker(move || wake_in.wake())));

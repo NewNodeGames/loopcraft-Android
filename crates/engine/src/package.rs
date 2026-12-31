@@ -1374,7 +1374,13 @@ mod tests {
         }
         // A muted channel is not heard, so its plugin is not worth a warning.
         run(&mut s, "channel.set", json!({"channel": ch, "muted": true}));
-        assert_eq!(loop_export(&mut s, &dir.join("muted.wav"), json!({})).len(), 1);
+        let effect_warning = loop_export(&mut s, &dir.join("muted.wav"), json!({}));
+        assert_eq!(effect_warning.len(), 1);
+        assert!(effect_warning[0].contains("Big Verb"));
+        run(&mut s, "mixer.set", json!({"insert": 1, "bypass": true}));
+        assert!(loop_export(&mut s, &dir.join("bypassed.wav"), json!({})).is_empty());
+        run(&mut s, "mixer.set", json!({"insert": 1, "bypass": false}));
+        assert_eq!(loop_export(&mut s, &dir.join("restored.wav"), json!({})), effect_warning);
         // Nor is an effect that is switched off.
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": false}));
         assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());

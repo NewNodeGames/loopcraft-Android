@@ -161,8 +161,9 @@ const MAX_FOLDERS: usize = 64;
 const MAX_KEYS: usize = 4096;
 /// Longest folder path kept.
 const MAX_PATH: usize = 1024;
-/// Characters of a project's name a backup carries.
-const MAX_STEM: usize = 100;
+/// Bytes of a project's name a backup carries: with the stamp, any number and the extension, every
+/// name a backup or its part takes fits the 255 bytes a file name may have.
+const MAX_STEM: usize = 200;
 /// Files of the backup folder looked at.
 const MAX_LISTED: usize = 10_000;
 /// Length of a backup's time stamp: `YYYY-MM-DD HH-MM-SS`.
@@ -278,6 +279,11 @@ fn stamp(secs: u64) -> String {
     let (day, month) = (day_of_year - (153 * shifted + 2) / 5 + 1, if shifted < 10 { shifted + 3 } else { shifted - 9 });
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02} {:02}-{:02}-{:02}", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// The file name of the backup [`parse`] reads.
+fn backup_name(project: &str, saved: &str, seq: u64) -> String {
+    if seq == 0 { format!("{project} {saved}.{PROJECT_EXTENSION}") } else { format!("{project} {saved} {seq}.{PROJECT_EXTENSION}") }
 }
 
 /// The backup a file name stands for: `<project> <stamp>.loopproj`, or `<project> <stamp> <n>.loopproj`
@@ -561,6 +567,13 @@ fn is_list(file: &Path) -> bool {
     std::fs::canonicalize(file).is_ok_and(|real| kept(&real))
 }
 
+/// The project name the backups of the file at `path` carry: its first [`MAX_STEM`] bytes, cut
+/// between characters.
+fn backup_stem(path: &str) -> String {
+    let stem = Path::new(path).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default();
+    stem.char_indices().take_while(|(at, c)| at + c.len_utf8() <= MAX_STEM).map(|(_, c)| c).collect()
+}
+
 /// Puts a version of the project file at `path` in the backup folder, and returns its entry (`None`
 /// when none are kept) with a warning when the list may not name it; no other backup goes. `write`
 /// puts the version in the file it is given; `saved` is when the version was written (seconds since
@@ -575,7 +588,7 @@ fn make_backup(
         return Ok(None);
     }
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
-    let project: String = Path::new(path).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
+    let project = backup_stem(path);
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
     // Written in full under a name nothing lists, then published: no backup is ever seen half-written.
@@ -676,7 +689,7 @@ fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::i
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
     let after = backups().into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
     for seq in after..after.saturating_add(u64::from(MAX_BACKUPS)) {
-        let name = if seq == 0 { format!("{project} {saved}.{PROJECT_EXTENSION}") } else { format!("{project} {saved} {seq}.{PROJECT_EXTENSION}") };
+        let name = backup_name(project, &saved, seq);
         let to = dir.join(&name);
         match std::fs::hard_link(part, &to) {
             Ok(()) => return Ok(name),
@@ -1390,6 +1403,25 @@ pub(crate) mod tests {
     }
 
     /// Each change of the list builds on the one before, also when two come at once.
+    /// Every name a backup of a long project name takes fits 255 bytes, and reads back as that project.
+    #[test]
+    fn long_names_fit_a_file_name() {
+        for copies in [75, 80, 200] {
+            let name = "界".repeat(copies);
+            let path = format!("/songs/{name}.{PROJECT_EXTENSION}");
+            let project = backup_stem(&path);
+            assert!(name.len() > MAX_STEM && name.starts_with(&project) && project.len() > MAX_STEM - 3, "{copies} copies: cut between characters");
+            let saved = stamp(1_700_000_000);
+            for seq in [0, 1, u64::MAX] {
+                let backup = backup_name(&project, &saved, seq);
+                assert!(backup.len() <= 255, "{copies} copies, number {seq}: {} bytes", backup.len());
+                assert_eq!(parse(&backup).map(|b| (b.project, b.seq)), Some((project.clone(), seq)));
+            }
+            assert!(format!("{project}.{}.part", MAX_BACKUPS - 1).len() <= 255);
+        }
+        assert_eq!(backup_stem("/songs/my song.loopproj"), "my song");
+    }
+
     #[test]
     fn changes_of_the_list_of_backups_take_turns() {
         let dir = std::env::temp_dir().join(format!("loopcraft-backup-list-{}", std::process::id()));

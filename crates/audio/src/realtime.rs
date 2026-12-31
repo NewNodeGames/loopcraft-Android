@@ -271,7 +271,8 @@ impl Live {
         self.driven.clear();
         for (insert, slot, _, (base, amount), _) in controllers(stored) {
             let level = fx.get(insert).and_then(|chain| chain.level(slot));
-            let live = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
+            // A controller on a bypassed chain drives nothing, as one switched off.
+            let live = self.project.mixer.get(insert).filter(|live| !live.bypass).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
             let value = level.zip(live).map(|(level, live)| live.plugin.get(base) + live.plugin.get(amount) * level).filter(|value| value.is_finite());
             if self.driven.len() < self.driven.capacity() {
                 self.driven.push(value);

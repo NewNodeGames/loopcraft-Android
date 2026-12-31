@@ -425,7 +425,9 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
     (both || *patterns != b.patterns, both || *mixer != b.mixer || !loopcraft_project::same_effects(a, b))
 }
 
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>);
+/// A project to step back or on to, its label, whether it put tracks elsewhere, its patterns' ids
+/// and the mixer track selected in it.
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>, usize);
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
@@ -886,10 +888,17 @@ impl Session {
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let Some((mut p, label, moves_tracks, ids, insert)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        // A step that moved, added or deleted mixer tracks selects the track the user had chosen
+        // in the state it goes to: the same place may hold another track there.
+        let instances = |project: &Project| project.mixer.iter().map(|t| t.instance).collect::<Vec<_>>();
+        let selected = self.insert;
+        if instances(&self.project) != instances(&p) {
+            self.insert = insert;
+        }
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
@@ -903,7 +912,7 @@ impl Session {
         hosting::carry_states(&self.project, &mut p);
         self.project = p;
         let to = if back { &mut self.redo } else { &mut self.undo };
-        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), selected));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -1100,7 +1109,7 @@ impl Session {
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids));
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, selected.2));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
@@ -1113,7 +1122,7 @@ impl Session {
                         hosting::let_go(self, &before, Some(&mut began.0), &now);
                         self.undo.push(began);
                     }
-                    if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                    if self.undo.last().is_some_and(|(began, _, _, ids, _)| same_project(began, &self.project) && ids == &self.pattern_ids) {
                         // The gesture is back where it began: its step would undo nothing. What it
                         // does next starts a step again.
                         self.undo.pop();

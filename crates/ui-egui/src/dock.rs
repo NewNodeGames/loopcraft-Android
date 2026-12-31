@@ -391,6 +391,9 @@ impl Desk {
             let front = app.desk.front_window;
             close_unfocused(app, front);
         }
+        if app.desk.reveal.is_some() {
+            ui.ctx().request_repaint();
+        }
         write_back(app, &before, &opened_before, room);
     }
 

@@ -944,6 +944,13 @@ mod tests {
         // The channel clicked again: its editor comes back in front.
         rig.click("rack.0.name");
         assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
+        // Minimised from its menu, clicking the channel again restores it and brings it back in front.
+        let panel_key = format!("plugin.{:?}", PluginTarget::Channel(id));
+        crate::tests_journeys::panel_row(&mut rig, &panel_key, "minimize");
+        assert!(!rig.has("plugin.Channel(0).presets"));
+        rig.click("rack.0.name");
+        assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
+        assert!(rig.has("plugin.Channel(0).presets"));
     }
 
     #[test]

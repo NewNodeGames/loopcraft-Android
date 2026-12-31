@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{ClipSource, Project, Tick, sampler};
+use loopcraft_project::{Clip, ClipSource, Project, Tick, sampler};
 use serde_json::{Value, json};
 
 use crate::commands::{CORE, Command, cmd, fits_track, flag, free_track, index, missing, no_history, num, path_of, tick};
@@ -685,15 +685,19 @@ fn arm_track(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Makes one take of a group the one that plays: `clip` itself, or with `step` the take after
-/// (1) or before (-1) the one that plays now. It takes the last of the group's places, so the
-/// playlist draws it over the others; `alone`, the others go and it is a clip like any other.
+/// (1) or before (-1) the one that plays now. Its takes are the clips of its group that lie over
+/// it on its track (not the parts of a split stack elsewhere, nor clips grouped with it on other
+/// tracks). It takes the last of the takes' places, so the playlist draws it over the others;
+/// `alone`, the others go and it is a clip like any other.
 fn pick_take(s: &mut Session, p: &Value, alone: bool) -> Result<Value> {
     let chosen = index(p, "clip", usize::MAX)?;
-    let group = s.project.clips.get(chosen).ok_or_else(|| missing("clip", chosen))?.group;
-    if group == 0 {
+    let c = s.project.clips.get(chosen).ok_or_else(|| missing("clip", chosen))?;
+    let (group, track, start, end) = (c.group, c.track, c.start, c.end());
+    let lies_over = |clip: &Clip| clip.group == group && clip.track == track && clip.start < end && start < clip.end();
+    let places: Vec<usize> = s.project.clips.iter().enumerate().filter(|(_, clip)| lies_over(clip)).map(|(i, _)| i).collect();
+    if group == 0 || places.len() < 2 {
         return Err(Error::BadParam(format!("clip {chosen} is not one of several takes")));
     }
-    let places: Vec<usize> = s.project.clips.iter().enumerate().filter(|(_, clip)| clip.group == group).map(|(i, _)| i).collect();
     let mut takes: Vec<_> = places.iter().filter_map(|i| s.project.clips.get(*i).cloned()).collect();
     match num(p, "step") {
         Some(step) if step > 0.0 => takes.rotate_left(1),
@@ -717,7 +721,9 @@ fn pick_take(s: &mut Session, p: &Value, alone: bool) -> Result<Value> {
     if let Some(clip) = clips.get_mut(playing) {
         clip.group = 0;
     }
-    clips.retain(|clip| clip.group != group);
+    for place in places.iter().rev().skip(1) {
+        clips.remove(*place);
+    }
     Ok(json!({"clip": playing + 1 - places.len()}))
 }
 
@@ -1452,6 +1458,45 @@ mod tests {
             (clip.start, clip.muted, kept.frames(), (kept.channels[0][0] * 1e6).round() as usize)
         };
         s.project.clips[from..].iter().map(of).collect()
+    }
+
+    #[test]
+    fn the_takes_of_a_clip_are_only_those_over_it_on_its_track() {
+        let (mut s, dir) = timed("comp");
+        // Three passes of a two-beat loop, cut through the whole stack at the second beat.
+        s.commit_take(counted(48000 * 3 + 100), 0, &Take { lap: Some((0, 192)), stack: true, ..Take::default() }).unwrap();
+        s.execute("playlist.split", &json!({"clips": [0], "tick": 96})).unwrap();
+        // A clip on another track grouped with them: not a take of any of them.
+        let elsewhere = loopcraft_project::Clip { track: 1, group: 0, ..s.project.clips[0].clone() };
+        s.edit().clips.push(elsewhere);
+        s.execute("playlist.group", &json!({"clips": [0, 6]})).unwrap();
+        let group = s.project.clips[0].group;
+        let other = s.project.clips[6].clone();
+        assert!(group != 0 && other.group == group && s.project.clips[..6].iter().all(|c| c.group == group && c.track == 0));
+        let half = |s: &Session, first: bool| -> Vec<(usize, bool)> {
+            let on = |c: &loopcraft_project::Clip| c.track == 0 && (c.start < 96) == first;
+            s.project.clips.iter().enumerate().filter(|(_, c)| on(c)).map(|(i, c)| (i, c.muted)).collect()
+        };
+        let (first, second) = (half(&s, true), half(&s, false));
+        assert_eq!((first.len(), second.len()), (3, 3), "the cut goes through the whole stack");
+
+        // Choosing a take of the first half leaves the second half and the other track as they were.
+        s.execute("playlist.useTake", &json!({"clip": first[0].0})).unwrap();
+        assert_eq!(half(&s, true).iter().filter(|(_, muted)| !muted).count(), 1);
+        assert_eq!(half(&s, false), second);
+        assert_eq!(s.project.clips.last(), Some(&other));
+        // Deleting its other takes deletes only those.
+        let kept = half(&s, true).iter().find(|(_, muted)| !muted).unwrap().0;
+        let out = s.execute("playlist.deleteOtherTakes", &json!({"clip": kept})).unwrap();
+        let first = half(&s, true);
+        assert_eq!((first.len(), first[0].0, first[0].1), (1, out["clip"].as_u64().unwrap() as usize, false));
+        assert_eq!(s.project.clips[first[0].0].group, 0);
+        assert_eq!(half(&s, false).iter().map(|(_, muted)| *muted).collect::<Vec<_>>(), second.iter().map(|(_, muted)| *muted).collect::<Vec<_>>());
+        assert_eq!(s.project.clips.last(), Some(&other));
+        // A grouped clip with no take over it is not one of several takes.
+        let alone = s.project.clips.len() - 1;
+        assert!(s.execute("playlist.useTake", &json!({"clip": alone})).unwrap_err().to_string().contains("not one of several takes"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

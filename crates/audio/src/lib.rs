@@ -1639,7 +1639,7 @@ impl Renderer {
 
     /// How many effects smart disable has asleep as of the last block.
     pub fn effects_asleep(&self) -> usize {
-        self.fx.iter().zip(&self.project.mixer).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
+        self.fx.iter().zip(&self.project.mixer).filter(|(_, insert)| !insert.bypass).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
     }
 
     /// The host's report on the block it just rendered: `secs` on its clock for `frames` of audio.
@@ -3179,7 +3179,7 @@ impl Renderer {
             let channel = channels.get(ch)?;
             Some((Place::Channel(ch), if channel.insert < inserts { channel.insert } else { 0 }, failed(&channel.plugin)?))
         });
-        let effects = mixer.iter().enumerate().flat_map(|(insert, track)| {
+        let effects = mixer.iter().enumerate().filter(|(_, track)| !track.bypass).flat_map(|(insert, track)| {
             let on = track.effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
             on.filter_map(move |(slot, s)| Some((Place::Effect { insert, slot }, insert, failed(&s.plugin)?)))
         });
@@ -3570,7 +3570,10 @@ impl Renderer {
         let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
-            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            // A bypassed chain is passed over whole: its effects keep their memory for when it is back.
+            if !ins.bypass {
+                unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            }
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {
                 std::mem::swap(l, r);

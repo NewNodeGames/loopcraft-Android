@@ -634,6 +634,7 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.color = src.color;
     dst.volume = within(src.volume, 0.0, 2.0, 1.0);
     dst.pan = within(src.pan, -1.0, 1.0, 0.0);
+    dst.bypass = src.bypass;
     dst.invert = src.invert;
     dst.swap = src.swap;
     dst.width = within(src.width, 0.0, 2.0, 1.0);
@@ -1214,7 +1215,7 @@ mod tests {
         run(
             &mut s,
             "mixer.set",
-            json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true, "invert": true, "swap": true, "width": 0.5}),
+            json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true, "bypass": true, "invert": true, "swap": true, "width": 0.5}),
         );
         assert!(s.project.mixer[1].invert && s.project.mixer[1].swap && s.project.mixer[1].width == 0.5);
         run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "delay"}));
@@ -1225,6 +1226,7 @@ mod tests {
 
         run(&mut s, "mixer.duplicate", json!({"insert": 1, "to": 2}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[2]);
+        assert!(to.bypass);
         assert_eq!(
             (&to.name, to.color, to.volume, to.pan, to.invert, to.swap, to.width, &to.effects),
             (&from.name, from.color, from.volume, from.pan, true, true, 0.5, &from.effects)
@@ -1243,12 +1245,18 @@ mod tests {
         s.insert = 6;
         assert_eq!(run(&mut s, "mixer.loadState", json!({"path": path})), json!({"effects": 1, "warnings": []}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[6]);
+        assert!(to.bypass);
         assert_eq!(
             (&to.name, to.volume, to.invert, to.swap, &to.effects, to.muted, &to.sends),
             (&from.name, from.volume, true, true, &from.effects, false, &Vec::new())
         );
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project.mixer[6], Insert::default());
+
+        run(&mut s, "mixer.set", json!({"insert": 1, "bypass": false}));
+        run(&mut s, "mixer.saveState", json!({"insert": 1, "path": path}));
+        run(&mut s, "mixer.loadState", json!({"insert": 2, "path": path}));
+        assert!(!s.project.mixer[2].bypass);
 
         // What a file says is brought into range; a file that is no state changes nothing.
         let wild = dir.join("wild.loopmix");

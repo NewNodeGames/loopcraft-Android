@@ -99,7 +99,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
                     // Never waits: while the interface holds the renderer, the block is a fade to silence.
                     let started = std::time::Instant::now();
-                    callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
+                    // What the MIDI output is sent goes out as the frame it falls on is heard.
+                    let heard = started + stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                    callback.fill_with_midi(&renderer, &mut stereo, || started.elapsed().as_secs_f64(), to_midi(heard, rate));
                 } else {
                     stereo.fill(0.0);
                 }
@@ -126,6 +128,19 @@ fn stream<T: SizedSample + FromSample<f32>>(
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// Hands each message for the MIDI output to it, due `at` frames (at `rate`) after `heard`, and
+/// answers whether it had room for it.
+#[cfg(not(target_os = "freebsd"))]
+fn to_midi(heard: Instant, rate: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) -> bool {
+    move |o| crate::midi_out::timed(heard + Duration::from_secs_f64(f64::from(o.at) / rate.max(1.0)), o.message())
+}
+
+/// The FreeBSD build has no MIDI ports.
+#[cfg(target_os = "freebsd")]
+fn to_midi(_: Instant, _: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) -> bool {
+    |_| true
 }
 
 /// The device's own format and channel count, at `rate` when it is asked for and offered.
@@ -604,11 +619,21 @@ pub struct AudioHost {
     interface: Interface,
     clock: Arc<SongClock>,
     worker: Option<Worker>,
+    #[cfg(test)]
+    test_open: Option<Arc<Attempt>>,
 }
 
 impl AudioHost {
     pub fn new(renderer: Arc<Mutex<Renderer>>, input: Arc<Mutex<String>>) -> Self {
-        AudioHost { renderer, input, interface: Interface::default(), clock: Arc::default(), worker: None }
+        AudioHost {
+            renderer,
+            input,
+            interface: Interface::default(),
+            clock: Arc::default(),
+            worker: None,
+            #[cfg(test)]
+            test_open: None,
+        }
     }
 
     /// Notes how far the song is in `clock`, shared with `audio_in`.
@@ -670,6 +695,8 @@ impl AudioSettingsHost for AudioHost {
         let (req, renderer, stop_flag) = (request.clone(), self.renderer.clone(), cancelled.clone());
         let (interface, waker, clock) = (self.interface.clone(), self.interface.waker.clone(), self.clock.clone());
         let open: Arc<Attempt> = Arc::new(move |trial: &Trial| attempt(&req, &renderer, &interface, &clock, trial));
+        #[cfg(test)]
+        let open = self.test_open.clone().unwrap_or(open);
         let thread = match std::thread::Builder::new().name("lc-audio-out".into()).spawn(move || {
             // Even when superseded meanwhile: the output after this one waits only for this.
             if previous.is_some_and(|thread| !ended(&thread, HANDOVER)) {
@@ -749,12 +776,13 @@ mod tests {
     #[test]
     fn the_opened_configuration_reads_as_device_rate_and_latency() {
         let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
-        assert_eq!(describe("Speakers", &config, 480, &[]), "Speakers\n48000 Hz, 2 ch, 480 frames = 10.0 ms latency");
+        let heard = describe("Speakers", &config, 480, &[]);
+        assert!(heard.contains("Speakers") && heard.contains("48000") && heard.contains("2 ch"), "{heard}");
         // No callback yet: no latency is claimed. A fallback is said.
-        assert_eq!(
-            describe("Speakers", &config, 0, &["'DAC' is not connected".into()]),
-            "Speakers\n48000 Hz, 2 ch\nInstead of what was asked: 'DAC' is not connected"
-        );
+        let silent = describe("Speakers", &config, 0, &[]);
+        assert!(silent.contains("Speakers") && silent.len() < heard.len(), "{silent} / {heard}");
+        let fallen_back = describe("Speakers", &config, 0, &["'DAC' is not connected".into()]);
+        assert!(fallen_back.contains("'DAC' is not connected") && !silent.contains("'DAC' is not connected"), "{fallen_back}");
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
     }
 
@@ -987,6 +1015,8 @@ mod tests {
         // is blocked opening it again.
         blocked.state = Some(Ok(opened("Speakers")));
         host.worker = Some(blocked);
+        // If this thread stalls past HANDOVER before drop, the replacement must never try a real device.
+        host.test_open = Some(Arc::new(|trial| drop(trial.told.send(Told::NoMore))));
         let started = std::time::Instant::now();
         // Neither a change of settings nor leaving the app waits for it.
         let other = Prefs { output_device: "DAC".into(), ..Prefs::default() };

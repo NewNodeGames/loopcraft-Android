@@ -33,7 +33,10 @@ in the list, and `Project::switch_arrangement` swaps one in. What follows a patt
 automation clip wherever it is played goes over `Project::clip_lists()`, and `sanitise` holds
 every arrangement to the same rules.
 
-The project has a time signature of its own (`beats_per_bar`, `beat_unit`), in force from tick 0. A
+The project has a time signature of its own (`beats_per_bar`, `beat_unit`), which supplies each arrangement's
+default opening meter. Applying `playlist.timeSignature` from tick 0 can give the active arrangement
+its own opening signature marker, anchored at tick 0. The range edit preserves existing signature
+markers outside the selection and is rejected if rounding or settling would change them. A
 marker of the kind `signature` changes it from its tick on, which is a bar line of the signature
 before it (`Project::settle_signatures` keeps that so: commands and `sanitise` call it). One
 mapping answers every question about a place in the song, `Project::bars()`
@@ -66,9 +69,14 @@ full scale and repeatable). `cargo test -p loopcraft-engine --test fuzz -- --ign
 
 Every user-visible action is a `Command` in `crates/engine/src/commands.rs`. `Session::execute`:
 
-1. keeps the current `Arc<Project>`;
+1. keeps the current `Arc<Project>`. Before a save with a file to write to (`file.save`,
+   `file.saveAs`, `file.saveNewVersion`), it first stores the installed plugins' current state in
+   the open project and keeps that project: what a save stores is no edit, so it makes no undo
+   step, keeps the redo, and leaves the project saved. A gesture under way and a running script
+   start their step from the stored state too;
 2. runs the command, which edits through `Arc::make_mut` (copy-on-write);
-3. on error, restores the kept project, so a failed command changes nothing;
+3. on error, restores the project as it was before anything was stored, so a failed command,
+   a failed save included, changes nothing;
 4. on success, if the project changed, pushes the kept project as an undo step. Passing
    `"drag": "<key>"` merges a continuous gesture into one step;
 5. hands the new project to the renderer.
@@ -222,7 +230,8 @@ repoints the channel as one project undo step.
 ## UI and automation
 
 The UI reads the session and dispatches commands; it owns only view state (zoom, scroll, the drag in
-progress). Every control is painted and hit-tested through `widgets::hit`, which registers an
-automation id and rectangle each frame. The control channel exposes commands, state, that id list,
-and synthetic pointer and keyboard input, so an agent can do anything a person can, and verify it
+progress). Every control is a framework component: the framework registers its automation key
+(`Props::automation_key`) and its access node (role, name, value, rectangle) each frame. The control
+channel exposes commands, state, `ui.widgets` (the projection of that access tree) and the
+framework's synthetic pointer and keyboard input, so an agent can do anything a person can, and verify it
 with `engine.inspect` or a screenshot. See [agents.md](agents.md).

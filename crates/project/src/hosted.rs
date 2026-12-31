@@ -58,7 +58,8 @@ impl Hosted {
 
     /// Keeps `bytes` as the saved state; `false`, and nothing changed, past [`MAX_STATE`].
     pub fn set_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() / 3 * 4 > MAX_STATE {
+        // Base64 pads the last group: the size it has as text is what the reader holds it to.
+        if bytes.len().div_ceil(3) * 4 > MAX_STATE {
             return false;
         }
         self.state = encode(bytes);
@@ -80,15 +81,13 @@ impl crate::Project {
     }
 
     /// Gives every hosted plugin a uid of its own, in place of a missing or shared one (a copied
-    /// channel's, say). Answers how many it gave.
-    pub fn give_uids(&mut self) -> usize {
-        let mut next = self.hosted().map(|h| h.uid).max().unwrap_or(0);
+    /// channel's, say): each the next `fresh` gives. Answers how many it gave.
+    pub fn give_uids(&mut self, mut fresh: impl FnMut() -> u64) -> usize {
         let (mut seen, mut given) = (std::collections::BTreeSet::new(), 0);
         for h in self.hosted_mut() {
             if h.uid == 0 || !seen.insert(h.uid) {
-                next = next.saturating_add(1);
-                h.uid = next;
-                seen.insert(next);
+                h.uid = fresh();
+                seen.insert(h.uid);
                 given += 1;
             }
         }
@@ -101,9 +100,14 @@ impl crate::Project {
         self.hosted().all(|h| h.uid != 0 && seen.insert(h.uid))
     }
 
+    /// The highest uid a hosted plugin of the project has; 0 without one.
+    pub fn last_uid(&self) -> u64 {
+        self.hosted().map(|h| h.uid).max().unwrap_or(0)
+    }
+
     /// A uid no hosted plugin of the project has, for one that is added.
     pub fn fresh_uid(&self) -> u64 {
-        self.hosted().map(|h| h.uid).max().unwrap_or(0).saturating_add(1)
+        self.last_uid().saturating_add(1)
     }
 }
 
@@ -241,7 +245,13 @@ mod tests {
         let mut h = Hosted::default();
         assert!(h.set_state(&[1, 2, 3]));
         assert_eq!(h.state_bytes(), vec![1, 2, 3]);
-        assert!(!h.set_state(&vec![0; MAX_STATE]));
-        assert_eq!(h.state_bytes(), vec![1, 2, 3]);
+        // The first size whose text, padded, is past the cap, and one far past it.
+        let most = MAX_STATE / 4 * 3;
+        for len in [most + 1, most + 2, MAX_STATE] {
+            assert!(!h.set_state(&vec![0; len]), "{len} bytes");
+            assert_eq!(h.state_bytes(), vec![1, 2, 3]);
+        }
+        assert!(h.set_state(&vec![0; most]));
+        assert_eq!(h.state.len(), MAX_STATE);
     }
 }

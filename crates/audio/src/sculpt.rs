@@ -10,7 +10,7 @@
 use std::f32::consts::TAU;
 
 use loopcraft_dsp::{Ladder, Svf, fract, pan_gains, svf_g};
-use loopcraft_project::{PPQ, Plugin, sampler as sm};
+use loopcraft_project::{PPQ, Plugin, PluginKind, sampler as sm};
 
 use crate::{cutoff_hz, key_ratio};
 
@@ -30,6 +30,22 @@ pub(crate) fn drawn(seed: u32) -> f32 {
     x = x.wrapping_mul(0x846C_A68B);
     x ^= x >> 16;
     (x >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Whether the pitch envelope of the sampler `p` moves its notes.
+fn bends(p: &Plugin) -> bool {
+    p.get(sm::PITCH_ENV) != 0.0 && p.get(sm::PITCH_DECAY) > 0.0
+}
+
+/// Whether its LFO moves their pitch.
+fn sways(p: &Plugin) -> bool {
+    p.get(sm::LFO_PITCH) > 0.0
+}
+
+/// Whether `p` is a sampler whose pitch moves as a note plays: how far through the sample the note
+/// is then depends on when it started.
+pub fn pitch_moves(p: &Plugin) -> bool {
+    p.kind == PluginKind::Sampler && (bends(p) || sways(p))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +112,16 @@ impl Stages {
 
     pub fn done(&self) -> bool {
         self.stage == Stage::Done
+    }
+
+    /// Moves `frames` on while held, stopping once the level has settled on the sustain.
+    pub fn skip(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if !matches!(self.stage, Stage::Attack | Stage::Hold | Stage::Decay) || (self.stage == Stage::Decay && self.level == self.sustain) {
+                break;
+            }
+            self.next();
+        }
     }
 
     pub fn next(&mut self) -> f32 {
@@ -270,7 +296,7 @@ impl Sculpt {
             coefs: [0.0; 3],
         });
         let swept = filter.is_some() && g(sm::LFO_CUTOFF) > 0.0;
-        let lfo = (swept || g(sm::LFO_PITCH) > 0.0 || g(sm::LFO_VOLUME) > 0.0 || g(sm::LFO_PAN) > 0.0).then(|| Lfo {
+        let lfo = (swept || sways(p) || g(sm::LFO_VOLUME) > 0.0 || g(sm::LFO_PAN) > 0.0).then(|| Lfo {
             shape: g(sm::LFO_SHAPE) as u8,
             phase: 0.0,
             inc: g(sm::LFO_RATE) / sr,
@@ -286,12 +312,11 @@ impl Sculpt {
             volume: g(sm::LFO_VOLUME),
             pan: g(sm::LFO_PAN),
         });
-        let bend = g(sm::PITCH_ENV);
-        (amp.is_some() || filter.is_some() || lfo.is_some() || bend != 0.0).then(|| Sculpt {
+        (amp.is_some() || filter.is_some() || lfo.is_some() || bends(p)).then(|| Sculpt {
             amp,
             filter,
             lfo,
-            bend,
+            bend: g(sm::PITCH_ENV),
             bend_frames: g(sm::PITCH_DECAY) * sr,
             one_shot,
             sr,
@@ -354,6 +379,13 @@ impl Sculpt {
             (lfo.cycle, lfo.phase) = (cycles as u32, cycles.fract() as f32);
         }
         lfo.placed = true;
+    }
+
+    /// Runs the amplitude envelope `frames` on ([`Stages::skip`]).
+    pub fn skip(&mut self, frames: usize) {
+        if let Some(amp) = &mut self.amp {
+            amp.skip(frames);
+        }
     }
 
     /// The note's end.

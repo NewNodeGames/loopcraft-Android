@@ -12,7 +12,8 @@
 //! Nothing else: no expressions, and no file or process is touched beyond what the commands
 //! themselves do. A script is read whole before anything runs (unknown commands, unclosed repeats
 //! are errors with their line), runs within bounds ([`MAX_LINES`], [`MAX_STEPS`], [`MAX_DEPTH`]),
-//! and is one undo step unless it says `# undo: each` (or takes the project to another file). A
+//! and is one undo step unless it says `# undo: each` (or takes the project to another file, or
+//! undoes or redoes: then the history is left as the commands left it). A
 //! command that fails stops it, and the project is left as it was before the script.
 //!
 //! `script.record` keeps every command that runs from then on (not those a script runs) until
@@ -30,7 +31,7 @@ use serde_json::{Value, json};
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
 use crate::{Error, Result, Session, UNDO_LIMIT, autosave, userpresets};
 
-const LABEL: &str = "Run script";
+pub(crate) const LABEL: &str = "Run script";
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd(
@@ -95,6 +96,12 @@ pub struct Console {
     /// Scripts running now, one inside another, and the lines they may still run between them.
     depth: usize,
     left: usize,
+    /// How many times the history was stepped (undone or redone): a script that did is not one step.
+    pub(crate) stepped: usize,
+    /// The project each script running now started from, outermost first, with the plugins'
+    /// state the saves it ran stored: where its one undo step starts. One per script, however
+    /// many times it saves.
+    pub(crate) bases: Vec<Arc<loopcraft_project::Project>>,
 }
 
 impl Console {
@@ -463,7 +470,7 @@ fn source(p: &Value) -> Result<String> {
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let text = source(p)?;
-    let typed = flag(p, "typed") == Some(true);
+    let typed = flag(p, "typed")? == Some(true);
     if typed {
         let history = &mut s.scripts.history;
         if history.back() != Some(&text) {
@@ -486,14 +493,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let (path, dirty) = (s.path.clone(), s.dirty);
+    let pattern_ids = s.pattern_ids.clone();
+    let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
+    let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
+    let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
     let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
+    s.scripts.bases.push(before.clone());
     let outcome = runner.block(s, &script.lines);
     s.scripts.depth -= 1;
+    let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
     }
@@ -504,21 +516,42 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped = match outcome {
         Ok(stopped) => stopped,
         Err(fault) => {
-            // All or nothing: the project goes back to what it was, with its file and its history.
-            // Saved or opened on the way, it may differ from its file now: it counts as unsaved.
+            // All or nothing: the project goes back to what it was, with its file, its history and
+            // the track armed on it. Saved or opened on the way, it may differ from its file now:
+            // it counts as unsaved.
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
-            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
+            // Only the plugins it let go of take the settings they ran with: they load again.
+            let mut restored = before;
+            crate::hosting::carry_removed(s, &base, &mut restored);
+            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
+            s.pattern_ids = pattern_ids;
+            s.view.arrange.armed = armed;
+            s.controllers.program = program;
+            s.controllers.outbox.truncate(pending);
+            // Putting back mixer tracks the script renumbered renumbers them again: the meters'
+            // peaks gathered meanwhile, and those selected together, are by the script's order.
+            if s.mixer_edits != mixer_edits {
+                s.together.clear();
+                s.mixer_edits = s.mixer_edits.wrapping_add(1);
+            }
             s.sync();
             return Err(failed(s, fault));
         }
     };
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
-    if !script.each && s.path == path {
-        let changed = !Arc::ptr_eq(&before, &s.project) && *before != *s.project;
+    // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
+    if !script.each && s.path == path && s.scripts.stepped == stepped {
+        // The plugins' own state a save stored on the way is no edit either: the step starts from
+        // it. A state the script loaded is one, and stays in the step.
+        let before = base;
+        // A script that only took the armed track elsewhere among tracks like it changed it too.
+        let changed =
+            !Arc::ptr_eq(&before, &s.project) && (!crate::same_project(&before, &s.project) || s.view.arrange.armed != armed || s.pattern_ids != pattern_ids);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
-            s.undo.push((before, LABEL));
+            // Its undo or redo disarms if it put tracks elsewhere.
+            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }
@@ -783,7 +816,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn output(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut out = if flag(p, "clear") == Some(true) {
+    let mut out = if flag(p, "clear")? == Some(true) {
         s.scripts.entries.clear();
         json!({"open": s.view.tools.script_output})
     } else {

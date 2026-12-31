@@ -18,13 +18,13 @@ mod soundfont;
 mod spectrum;
 mod stretch;
 
-pub use capture::{SWEEP_SECS, delay_of, resample, sweep};
+pub use capture::{SWEEP_SECS, delay_of, resample, resample_part, resample_reach, sweep};
 pub use convolve::{BLOCK, Convolver, Impulse};
 pub use fft::Fft;
 pub use slice::{Onset, Slicing, TEMPO_RANGE, onsets, tempo};
 pub use soundfont::{Preset, Region, SoundFont};
 pub use spectrum::{FLOOR_DB, LOWEST_HZ, Spectrogram};
-pub use stretch::{MAX_RATIO, Quality, pitch, stretch, warp};
+pub use stretch::{MAX_RATIO, Quality, pitch, stretch, stretched_frames, warp};
 
 /// Decoded audio: one `Vec<f32>` per channel, all the same length.
 #[derive(Clone, Debug, Default, PartialEq)]

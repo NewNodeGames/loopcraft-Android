@@ -15,3 +15,8 @@
 # contributors.py run, and the next build, drop them.
 
 [people]
+
+[people.jithoomihir-cpu]
+real_name = "Mihir"
+display_name = "Jithalo"
+sync_github_name = false

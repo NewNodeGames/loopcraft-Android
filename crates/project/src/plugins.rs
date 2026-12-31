@@ -286,7 +286,7 @@ pub mod bass_line {
 }
 
 /// Drum Machine parameter indexes. Its pieces play on the keys from [`super::ROOT_KEY`] up, in the
-/// order of [`PIECES`], and again every `PIECES.len()` keys above and below.
+/// order of `PIECES`, and again every `PIECES.len()` keys above and below.
 pub mod drum_machine {
     pub const KICK_TUNE: usize = 0;
     pub const KICK_DECAY: usize = 1;
@@ -1523,11 +1523,17 @@ pub struct Plugin {
     /// The hosted kinds: which installed plugin this is. Every other kind has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted: Option<Box<Hosted>>,
+    /// Sampler: it plays only part of its file (a take played from the file it was captured into):
+    /// these of its channels, the first and how many (one, heard on both sides, or two), and no frame
+    /// outside its region, not even to read between two frames. None (and in projects from before
+    /// it): the first two channels, read as they come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<(u16, u16)>,
 }
 
 impl Plugin {
     pub fn new(kind: PluginKind) -> Self {
-        Plugin { kind, params: kind.params().iter().map(|d| d.default).collect(), sample: String::new(), samples: Vec::new(), hosted: None }
+        Plugin { kind, params: kind.params().iter().map(|d| d.default).collect(), sample: String::new(), samples: Vec::new(), hosted: None, part: None }
     }
 
     /// The installed plugin `hosted`, as an instrument or as an effect.

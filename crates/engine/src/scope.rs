@@ -48,6 +48,12 @@ pub fn isolate() {
     CURRENT.set(fresh());
 }
 
+/// Gives the calling thread the state `id` ([`current`] on another thread), to share it.
+#[cfg(test)]
+pub(crate) fn share(id: u64) {
+    CURRENT.set(id);
+}
+
 /// Whether the calling thread has a state of its own.
 pub fn isolated() -> bool {
     current() != PROCESS

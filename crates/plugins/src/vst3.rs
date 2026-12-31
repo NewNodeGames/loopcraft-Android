@@ -49,12 +49,31 @@ pub struct Descriptor {
 
 /// One loaded plugin bundle.
 pub struct Module {
-    factory: ComPtr<IPluginFactory>,
+    /// `None` only while the module is let go: released before the bundle is told so.
+    factory: Option<ComPtr<IPluginFactory>>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
-    /// The library, let go after the factory; `None` for a module that is part of this program (a test's).
-    library: Option<libloading::Library>,
+    /// The bundle's binary, closed last; `None` for a module that is part of this program (a test's).
+    library: Option<Box<dyn Binary>>,
     crashed: AtomicU32,
+}
+
+/// A bundle's binary as it is loaded: told it is let go by [`Binary::exit`], closed as it is dropped.
+pub trait Binary: Send + Sync {
+    /// Calls the bundle's exit function, if it has one.
+    fn exit(&self);
+}
+
+impl Binary for libloading::Library {
+    fn exit(&self) {
+        let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
+        // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
+        unsafe {
+            if let Ok(exit) = self.get::<unsafe extern "system" fn() -> bool>(name) {
+                exit();
+            }
+        }
+    }
 }
 
 // SAFETY: a factory may be asked for classes and instances from any thread (VST3's own rule for
@@ -136,15 +155,15 @@ impl Module {
                 .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
                 .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
             let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
-            Module::with_factory(factory, path, Some(library))
+            Module::with_factory(factory, path, Some(Box::new(library)))
         })
         .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
         open.push((path.to_path_buf(), Arc::downgrade(&module)));
         Ok(module)
     }
 
-    /// The audio classes `factory` offers, as the bundle at `path`.
-    pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<libloading::Library>) -> Result<Arc<Module>, String> {
+    /// The audio classes `factory` offers, as the bundle at `path` whose binary is `library`.
+    pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<Box<dyn Binary>>) -> Result<Arc<Module>, String> {
         let second = factory.cast::<IPluginFactory2>();
         // SAFETY: the factory's own listing, with plain structs it fills.
         let plugins = unsafe {
@@ -176,13 +195,13 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
     fn create<I: Interface>(&self, cid: &TUID) -> Option<ComPtr<I>> {
         let mut object: *mut c_void = ptr::null_mut();
-        let factory = &self.factory;
+        let factory = self.factory.as_ref()?;
         // SAFETY: the factory makes the object; `ComPtr` takes the reference it hands back.
         let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) }).ok()?;
         if made != kResultOk {
@@ -193,25 +212,41 @@ impl Module {
     }
 }
 
+impl Module {
+    /// Lets `module` go now, as dropping it does, and says whether the bundle's code crashed: a scan
+    /// leaves such a bundle out. One that something else still holds is let go later, with it.
+    pub fn close(module: Arc<Module>) -> Result<(), String> {
+        let Ok(mut module) = Arc::try_unwrap(module) else { return Ok(()) };
+        module.unload().map_err(|code| format!("{} crashed and was left loaded: {}", module.path.display(), guard::describe(code)))
+    }
+
+    /// Releases the factory, tells the bundle it is let go and closes its library, each under the
+    /// guard. A bundle whose code crashed, before or on the way, is not called again: it stays
+    /// loaded as the crash left it, and the crash is the error.
+    fn unload(&mut self) -> Result<(), u32> {
+        let Some(library) = self.library.take() else { return Ok(()) };
+        // Nothing here is let go but step by step below: what a crash stops short of stays as it is.
+        let mut held = std::mem::ManuallyDrop::new((self.factory.take(), library));
+        let crashed = self.crashed.load(Ordering::Acquire);
+        if crashed != 0 {
+            return Err(crashed);
+        }
+        // The factory is released while its code is still there, then the bundle is told it is let
+        // go, and its library is closed last, each step only once the one before it did not crash.
+        // (Left to go as a field, the factory would be released after the library is closed: a call
+        // into code no longer there.)
+        let factory = held.0.take();
+        guard::call(move || drop(factory)).and_then(|()| guard::call(|| held.1.exit()))?;
+        let (_, library) = std::mem::ManuallyDrop::into_inner(held);
+        // Closing it runs the bundle's own unloading code too.
+        guard::call(move || drop(library))
+    }
+}
+
 impl Drop for Module {
     fn drop(&mut self) {
-        let Some(library) = self.library.take() else { return };
-        // A bundle whose code crashed stays loaded, as the crash left it.
-        if self.crashed.load(Ordering::Acquire) != 0 {
-            std::mem::forget(library);
-            return;
-        }
-        // The factory goes first, then the bundle is told it is let go.
-        // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
-        let ended = guard::call(|| unsafe {
-            let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
-            if let Ok(exit) = library.get::<unsafe extern "system" fn() -> bool>(name) {
-                exit();
-            }
-        });
-        if ended.is_err() {
-            std::mem::forget(library);
-        }
+        // A crash here has nobody to tell: [`Module::close`] is for whoever needs to know.
+        let _ = self.unload();
     }
 }
 
@@ -329,6 +364,8 @@ impl IComponentHandlerTrait for Handler {
 struct Stream {
     bytes: RefCell<Vec<u8>>,
     at: Cell<usize>,
+    /// It was handed more than a state may be, which it did not take.
+    full: Cell<bool>,
 }
 
 impl Class for Stream {
@@ -337,7 +374,7 @@ impl Class for Stream {
 
 impl Stream {
     fn of(bytes: Vec<u8>) -> ComWrapper<Stream> {
-        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0) })
+        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0), full: Cell::new(false) })
     }
 }
 
@@ -366,7 +403,11 @@ impl IBStreamTrait for Stream {
         let n = usize::try_from(count).unwrap_or(0);
         let mut bytes = self.bytes.borrow_mut();
         let at = self.at.get().min(bytes.len());
-        if buffer.is_null() || at + n > loopcraft_project::hosted::MAX_STATE {
+        if at + n > loopcraft_project::hosted::MAX_STATE {
+            self.full.set(true);
+            return kInvalidArgument;
+        }
+        if buffer.is_null() {
             return kInvalidArgument;
         }
         // SAFETY: the plugin hands `count` bytes at `buffer`.
@@ -792,9 +833,8 @@ pub(crate) struct Editor {
 /// One copy of a plugin, set up to play at one rate.
 ///
 /// Its fields are let go in the order they are declared: the processor before the component it
-/// is part of, as VST3 wants.
+/// is part of, as VST3 wants, and its bundle last.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -813,11 +853,18 @@ pub struct Instance {
     active: AtomicBool,
     crashed: AtomicU32,
     latency: AtomicU32,
+    /// Its state was too large when last asked for ([`Instance::save`]).
+    too_large: AtomicBool,
+    /// Its component or controller failed to give its state when last asked ([`Instance::save`]).
+    failed: AtomicBool,
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last: the bundle's exit and the closing of its library must come after everything it made
+    /// is released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.
@@ -862,7 +909,7 @@ impl Instance {
             format!("{name} crashed as it started: {}", guard::describe(code))
         };
         // SAFETY: a component the factory made, started as VST3 says, with our host as its context.
-        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(&stopped)?;
+        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(stopped)?;
         if started != kResultOk {
             return Err(format!("{name} would not start"));
         }
@@ -870,11 +917,11 @@ impl Instance {
         // Its controller: a class of its own, or the component itself.
         let mut controller_cid: TUID = [0; 16];
         // SAFETY: the component's own answer, into a plain id.
-        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(&stopped)? == kResultOk;
+        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(stopped)? == kResultOk;
         let (controller, separate) = match named.then(|| module.create::<IEditController>(&controller_cid)).flatten() {
             Some(controller) => {
                 // SAFETY: as for the component.
-                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(&stopped)? == kResultOk;
+                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(stopped)? == kResultOk;
                 (ok.then_some(controller), true)
             }
             None => (component.cast::<IEditController>(), false),
@@ -896,6 +943,8 @@ impl Instance {
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
+            too_large: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -1077,19 +1126,52 @@ impl Instance {
         Ok(())
     }
 
-    /// Its state as it saves it: the component's, then a separate controller's. Main thread.
+    /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
+    /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
+    /// None too, with `failed` set, where either fails, but for a controller that has no state of
+    /// its own.
     pub fn save(&self) -> Option<Vec<u8>> {
-        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
+        self.too_large.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
+        let failed = || self.failed.store(true, Ordering::Release);
+        // The bytes, or what it answered instead; None where it crashed or gave too much.
+        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Result<Vec<u8>, tresult>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
-            (self.call(|| save(s.as_ptr())).ok()? == kResultOk).then(|| stream.bytes.take())
+            let saved = self.call(|| save(s.as_ptr()));
+            // Also where it crashed after that.
+            if stream.full.get() {
+                self.too_large.store(true, Ordering::Release);
+                return None;
+            }
+            let Ok(saved) = saved else {
+                failed();
+                return None;
+            };
+            Some(if saved == kResultOk { Ok(stream.bytes.take()) } else { Err(saved) })
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
-        let own = state(&|s| unsafe { component.getState(s) })?;
-        let controller = self.controller.as_ref().filter(|_| self.separate);
-        // SAFETY: as above, for the controller.
-        let theirs = controller.and_then(|controller| state(&|s| unsafe { controller.getState(s) })).unwrap_or_default();
+        let own = match state(&|s| unsafe { component.getState(s) })? {
+            Ok(bytes) => bytes,
+            Err(answer) if answer == kNotImplemented => return None,
+            Err(_) => {
+                failed();
+                return None;
+            }
+        };
+        let theirs = match self.controller.as_ref().filter(|_| self.separate) {
+            // SAFETY: as above, for the controller.
+            Some(controller) => match state(&|s| unsafe { controller.getState(s) })? {
+                Ok(bytes) => bytes,
+                Err(answer) if answer == kNotImplemented => Vec::new(),
+                Err(_) => {
+                    failed();
+                    return None;
+                }
+            },
+            None => Vec::new(),
+        };
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&(own.len() as u32).to_le_bytes());
         out.extend(own);
@@ -1394,10 +1476,10 @@ impl Played for Vst3 {
                     let pressed = PolyPressureEvent { channel: 0, pitch, pressure: n.vel.clamp(0.0, 1.0), noteId: -1 };
                     (Event_::EventTypes_::kPolyPressureEvent, Event__type0 { polyPressure: pressed })
                 } else if n.vel > 0.0 {
-                    let on = NoteOnEvent { channel: 0, pitch, tuning: 0.0, velocity: n.vel.clamp(0.0, 1.0), length: 0, noteId: -1 };
+                    let on = NoteOnEvent { channel: 0, pitch, tuning: 0.0, velocity: n.vel.clamp(0.0, 1.0), length: 0, noteId: n.note_id };
                     (Event_::EventTypes_::kNoteOnEvent, Event__type0 { noteOn: on })
                 } else {
-                    let off = NoteOffEvent { channel: 0, pitch, velocity: 0.0, noteId: -1, tuning: 0.0 };
+                    let off = NoteOffEvent { channel: 0, pitch, velocity: 0.0, noteId: n.note_id, tuning: 0.0 };
                     (Event_::EventTypes_::kNoteOffEvent, Event__type0 { noteOff: off })
                 };
                 Event {
@@ -1530,6 +1612,14 @@ impl Played for Vst3 {
 
     fn save(&mut self) -> Option<Vec<u8>> {
         self.saver().and_then(|read| read())
+    }
+
+    fn too_large(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
+    }
+
+    fn failed(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.failed.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {

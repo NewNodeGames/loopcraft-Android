@@ -476,6 +476,117 @@ fn no_setting_makes_it_anything_but_finite_and_bounded() {
     }
 }
 
+/// A clip played backwards from some way in is where the whole of it would have been, also after
+/// many turns in a ping-pong loop so short that a frame or two cross it.
+#[test]
+fn a_voice_turned_around_far_into_a_tiny_ping_pong_loop_plays_what_the_whole_does() {
+    const LEN: usize = 6000;
+    let sample: Vec<f32> = (0..64).map(|i| (i * 7 % 64) as f32 / 64.0).collect();
+    for (frames, key) in [2.0, 3.0, 4.0, 9.0].into_iter().flat_map(|frames| [53, 60, 72, 84, 96].map(|key| (frames, key))) {
+        let around = [(sm::LOOP, 2.0), (sm::LOOP_START, 0.5), (sm::LOOP_END, 0.5 + frames / 64.0), (sm::ATTACK, 0.0)];
+        let shot = Shot { key, ..Shot::looped(sample.clone(), &around) };
+        let from = |played: usize| {
+            let mut voice = shot.voice();
+            voice.reverse(0, (played as f64, 0.0), LEN as f64);
+            std::iter::from_fn(move || voice.next()).take(LEN - played).map(|(l, _)| l).collect::<Vec<f32>>()
+        };
+        let whole = from(0);
+        for played in [10, 3000, 3001, 3002, 3003, 5000] {
+            // (Past the envelope's half-millisecond attack.)
+            let (rest, want) = (from(played), &whole[played..]);
+            assert_eq!(rest.len(), want.len(), "{frames} frames on key {key} from {played}");
+            assert!(rest.iter().zip(want).skip(20).all(|(a, b)| near(*a, *b, 0.001)), "{frames} frames on key {key} from {played}");
+        }
+    }
+}
+
+/// The same at speeds that add up with rounding noise, where a round can take a frame more or less.
+#[test]
+fn a_voice_turned_around_far_into_a_loop_counts_its_rounds_as_the_whole_does() {
+    let sample: Vec<f32> = (0..64).map(|i| (i * 7 % 64) as f32 / 64.0).collect();
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![sample] }));
+    for (mode, frames, speed) in [1.0, 2.0]
+        .into_iter()
+        .flat_map(|mode| [4.0, 9.0, 30.0].into_iter().flat_map(move |frames| [0.1, 0.3, 0.7, 1.1, 2.3].map(|speed| (mode, frames, speed))))
+    {
+        let len = 30_000;
+        for cross in [0.0, 1000.0 / SR as f32] {
+            let around = [(sm::LOOP, mode), (sm::LOOP_START, 0.0), (sm::LOOP_END, frames / 64.0), (sm::CROSSFADE, cross), (sm::ATTACK, 0.0)];
+            let channel = Shot::held(vec![], &around).channel();
+            let from = |played: usize| {
+                let mut voice = Voice::new(0, &channel, &bank, None, SR as f32 / speed, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+                voice.reverse(0, (played as f64, 0.0), len as f64);
+                std::iter::from_fn(move || voice.next()).take(len - played).map(|(l, _)| l).collect::<Vec<f32>>()
+            };
+            let whole = from(0);
+            for played in [1000, 5003, 19_000] {
+                // (Past the attack and the fades of the seams, which take many short rounds to settle.)
+                let (rest, want) = (from(played), &whole[played..]);
+                let what = format!("mode {mode}, {frames} frames crossed by {cross} at {speed} from {played}");
+                assert_eq!(rest.len(), want.len(), "{what}");
+                assert!(rest.iter().zip(want).skip(8000).all(|(a, b)| near(*a, *b, 0.001)), "{what}");
+            }
+        }
+    }
+}
+
+/// The same minutes into the clip: a round of a ping-pong loop is a frame short of twice its length.
+#[test]
+fn a_voice_turned_around_minutes_into_a_long_sample_plays_what_the_whole_does() {
+    const RATE: u32 = 48_000;
+    let seconds = |secs: usize| secs * RATE as usize;
+    let sample: Vec<f32> = (0..seconds(64)).map(|i| (i % 1499) as f32 / 1499.0).collect();
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: RATE, channels: vec![sample] }));
+    for (mode, end) in [(2.0, 1.0 / 2048.0), (1.0, 1.0 / 2048.0), (2.0, 1.0), (1.0, 1.0)] {
+        let channel = Shot::held(vec![], &[(sm::LOOP, mode), (sm::LOOP_START, 0.0), (sm::LOOP_END, end), (sm::ATTACK, 0.0)]).channel();
+        let from = |played: usize| {
+            let mut voice = Voice::new(0, &channel, &bank, None, RATE as f32, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            voice.reverse(0, (played as f64, 0.0), seconds(200) as f64);
+            std::iter::from_fn(move || voice.next()).map(|(l, _)| l)
+        };
+        let settled = 8000;
+        let rest = from(seconds(96)).skip(settled).take(4000);
+        let want = from(0).skip(seconds(96) + settled).take(4000);
+        assert!(rest.zip(want).all(|(a, b)| near(a, b, 0.001)), "mode {mode} up to {end}");
+    }
+}
+
+/// A clip of any length turned around on a sampler that plays backwards itself, round a loop:
+/// where it starts then is no whole frame, and still a place it plays.
+#[test]
+fn a_voice_turned_around_twice_is_heard_whatever_its_length() {
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![vec![0.5; 200_000]] }));
+    for mode in [0.0, 1.0, 2.0] {
+        let channel = Shot::held(vec![], &[(sm::LOOP, mode), (sm::REVERSE, 1.0), (sm::ATTACK, 0.0)]).channel();
+        for bpm in 60..=180 {
+            let len = 60.0 * SR as f64 / f64::from(bpm);
+            let mut voice = Voice::new(0, &channel, &bank, None, SR as f32, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            voice.reverse(0, (0.0, 0.0), len);
+            let heard = std::iter::from_fn(|| voice.next()).take(1000).filter(|(l, _)| l.abs() > 0.1).count();
+            assert!(heard > 900, "loop mode {mode} at {bpm} BPM: {heard} frames");
+        }
+    }
+}
+
+/// A loop shorter than a step of the note, from the very start of the region, which lies between frames.
+#[test]
+fn a_note_far_above_its_key_stays_in_a_loop_at_the_start_of_its_region() {
+    let frames = 2_000_003;
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![vec![0.5; frames]] }));
+    for mode in [1.0, 2.0] {
+        for start in (1..200).map(|i| i as f32 * 0.001_234_5) {
+            let around = [(sm::LOOP, mode), (sm::START, start), (sm::LOOP_START, start), (sm::LOOP_END, start + 6.0 / frames as f32)];
+            let channel = Shot::held(vec![], &around).channel();
+            let mut voice = Voice::new(0, &channel, &bank, None, SR as f32, 112, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            assert_eq!(std::iter::from_fn(|| voice.next()).take(1000).count(), 1000, "loop mode {mode} from {start}");
+        }
+    }
+}
+
 /// What the shaping costs: an eight-note chord of the plain sampler and of one with everything
 /// on, in milliseconds of one core per second of audio (see [`super::bench`]).
 #[test]
@@ -486,5 +597,325 @@ fn bench_sampler_shaped() {
         let (mut r, mut buf) = (looping(&solo(plugin), &super::bench::bank(), 44100), vec![0.0f32; 512]);
         let (ms, worst, _) = super::bench::cost(44100, 256, (8, 4.0), || r.render(&mut buf));
         println!("{name:<16}{ms:.2} ms a second of audio (worst block {worst:.3} ms)");
+    }
+}
+
+#[test]
+fn a_key_struck_under_a_pitch_curve_starts_at_the_curves_pitch() {
+    // A held sine sample, and a pitch curve an octave up (12 of its 48 semitones either way) over the song.
+    let struck = |curve: bool| {
+        let mut p = Project::default();
+        let ch = p.add_channel(Shot::looped(tones(&[440.0], 0.5), &[]).channel()).unwrap();
+        let target = Target::ChannelPitch { channel: p.channels[ch].id };
+        p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 0.625)], ..Default::default() }];
+        p.clips = vec![Clip {
+            track: 0,
+            start: 0,
+            len: 16 * 384,
+            offset: 0,
+            source: ClipSource::Automation { index: 0 },
+            muted: !curve,
+            group: 0,
+            audio: Default::default(),
+        }];
+        let mut bank = SampleBank::new();
+        bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![tones(&[440.0], 0.5)] }));
+        let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        let mut block = vec![0.0f32; 2 * 512];
+        r.render(&mut block);
+        r.note_on(ch, 60, 1.0);
+        let mut out = vec![0.0f32; 2 * 4000];
+        r.render(&mut out);
+        pitch(&out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>())
+    };
+    let (base, bent) = (struck(false), struck(true));
+    assert!(base > 300.0 && bent > base * 1.9 && bent < base * 2.1, "{base} {bent}");
+}
+
+#[test]
+fn a_wheel_written_into_its_pitch_curve_is_heard_once_from_the_first_key() {
+    // The pitch curve holds the wheel's bend (an octave up) and the wheel is still up, being written.
+    let struck = |bent: bool, read_first: bool| {
+        let mut p = Project::default();
+        let ch = p.add_channel(Shot::looped(tones(&[440.0], 0.5), &[]).channel()).unwrap();
+        p.channels[ch].settings.bend_range = 12.0;
+        let target = Target::ChannelPitch { channel: p.channels[ch].id };
+        p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 0.625)], ..Default::default() }];
+        let source = ClipSource::Automation { index: 0 };
+        p.clips = vec![Clip { track: 0, start: 0, len: 16 * 384, offset: 0, source, muted: !bent, group: 0, audio: Default::default() }];
+        let mut bank = SampleBank::new();
+        bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![tones(&[440.0], 0.5)] }));
+        let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        if bent {
+            r.bend(ch, 1.0);
+            r.bend_written(ch, true);
+        }
+        // Struck before a block has read the curve, or after.
+        if read_first {
+            r.render(&mut vec![0.0f32; 2 * 512]);
+        }
+        r.note_on(ch, 60, 1.0);
+        let mut out = vec![0.0f32; 2 * 4000];
+        // (The wheel glides over the first block.)
+        out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+        pitch(&out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>())
+    };
+    let base = struck(false, true);
+    for read_first in [false, true] {
+        let bent = struck(true, read_first);
+        assert!(base > 300.0 && bent > base * 1.9 && bent < base * 2.1, "{read_first}: {base} {bent}");
+    }
+}
+
+/// A tonal sample and a curve of its channel's pitch at `level` over the first bar, in song mode.
+fn sample_under_pitch(level: f32) -> (Renderer, usize) {
+    let mut p = Project::default();
+    let ch = p.add_channel(Shot::looped(tones(&[440.0], 0.5), &[]).channel()).unwrap();
+    p.channels[ch].settings.bend_range = 12.0;
+    let target = Target::ChannelPitch { channel: p.channels[ch].id };
+    p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, level)], ..Default::default() }];
+    let source = ClipSource::Automation { index: 0 };
+    p.clips = vec![Clip { track: 0, start: 0, len: 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![tones(&[440.0], 0.5)] }));
+    let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+    r.mode = PlayMode::Song;
+    r.play();
+    (r, ch)
+}
+
+/// The pitch of what `r` plays over the next 4000 frames.
+fn heard_pitch(r: &mut Renderer) -> f32 {
+    let mut out = vec![0.0f32; 2 * 4000];
+    out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+    pitch(&out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>())
+}
+
+#[test]
+fn a_sample_struck_with_the_wheel_written_keeps_its_pitch_as_the_take_plays_it_back() {
+    let (mut base, ch) = sample_under_pitch(0.5);
+    base.note_on(ch, 60, 1.0);
+    let base = heard_pitch(&mut base);
+    // The curve holds the bend the wheel wrote; the key is struck with the wheel up, then the wheel
+    // is let go. Played back, the curve gives the note its pitch as it starts, and it keeps it.
+    let (mut r, ch) = sample_under_pitch(0.625);
+    r.bend(ch, 1.0);
+    r.bend_written(ch, true);
+    r.note_on(ch, 60, 1.0);
+    let bent = heard_pitch(&mut r);
+    r.bend(ch, 0.0);
+    let let_go = heard_pitch(&mut r);
+    assert!(base > 300.0 && bent > base * 1.9 && bent < base * 2.1, "{base} {bent}");
+    assert!(let_go > base * 1.9 && let_go < base * 2.1, "{base} {let_go}");
+}
+
+#[test]
+fn a_key_struck_after_a_seek_starts_at_the_pitch_there() {
+    let (mut base, ch) = sample_under_pitch(0.5);
+    base.note_on(ch, 60, 1.0);
+    let base = heard_pitch(&mut base);
+    // A block read the +12 curve of the first bar; the song then jumps past it.
+    let (mut r, ch) = sample_under_pitch(0.625);
+    r.render(&mut vec![0.0f32; 2 * 512]);
+    r.seek(3.0 * 384.0);
+    r.note_on(ch, 60, 1.0);
+    let after = heard_pitch(&mut r);
+    assert!(base > 300.0 && after > base * 0.95 && after < base * 1.05, "{base} {after}");
+}
+
+#[test]
+fn a_wheel_being_written_is_heard_no_further_than_its_curve_can_hold() {
+    const RATE: f32 = 48000.0;
+    let pitch = |x: &[f32]| {
+        let matched = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f32>();
+        let lags = 24..800;
+        let best = lags.clone().map(matched).fold(0.0f32, f32::max);
+        lags.into_iter().find(|&lag| best > 1e-6 && matched(lag) >= 0.95 * best).map_or(0.0, |lag| RATE / lag as f32)
+    };
+    // The channel 36 semitones up, then the wheel an octave up: 48, the most a pitch curve holds.
+    // Then two octaves on a 24-semitone range: 60, which the curve holds as 48.
+    let heard = |range: f32, wheel: f32| {
+        let mut p = Project::default();
+        let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), pitch: 36.0, ..Channel::default() }).unwrap();
+        p.channels[ch].settings.bend_range = range;
+        let target = Target::ChannelPitch { channel: p.channels[ch].id };
+        p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 1.0)], ..Default::default() }];
+        let source = ClipSource::Automation { index: 0 };
+        p.clips = vec![Clip { track: 0, start: 0, len: 16 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE);
+        r.mode = PlayMode::Song;
+        r.play();
+        r.bend(ch, wheel);
+        r.bend_written(ch, true);
+        r.render(&mut vec![0.0f32; 2 * 500]);
+        r.note_on(ch, 24, 1.0);
+        let mut out = vec![0.0f32; 2 * 4000];
+        out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+        pitch(&out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>())
+    };
+    let (at_most, past) = (heard(12.0, 1.0), heard(24.0, 1.0));
+    assert!(at_most > 0.0 && (past - at_most).abs() <= 0.03 * at_most, "{past} Hz past the curve's range, {at_most} Hz at its end");
+}
+
+#[test]
+fn a_wheel_being_written_is_heard_as_the_curve_under_an_empty_one_holds_it() {
+    // An octave up, written into the whole-range curve; `over` it lies a narrow one, with a point or empty.
+    let heard = |over: Option<bool>| {
+        let (r, ch) = sample_under_pitch(0.625);
+        let mut p = Project::clone(&r.project);
+        if let Some(empty) = over {
+            let points = if empty { vec![] } else { vec![loopcraft_project::AutoPoint::at(0, 1.0)] };
+            p.automation.push(loopcraft_project::AutomationClip { points, min: 0.4, max: 0.55, ..p.automation[0].clone() });
+            p.clips.push(Clip { track: 1, source: ClipSource::Automation { index: 1 }, ..p.clips[0].clone() });
+        }
+        let mut r = Renderer::new(Arc::new(p), r.bank.clone(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        r.bend(ch, 1.0);
+        r.bend_written(ch, true);
+        r.note_on(ch, 60, 1.0);
+        heard_pitch(&mut r)
+    };
+    let (alone, under_empty, under_narrow) = (heard(None), heard(Some(true)), heard(Some(false)));
+    assert!((under_empty / alone - 1.0).abs() < 0.03, "{under_empty} under an empty curve, {alone} alone");
+    assert!(under_narrow < alone * 0.8, "{under_narrow} within the narrow curve that plays, {alone} alone");
+}
+
+#[test]
+fn a_wheel_being_written_bends_its_held_note_again_once_the_curve_is_undone() {
+    const RATE: f32 = 48000.0;
+    let pitch = |x: &[f32]| {
+        let matched = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f32>();
+        let lags = 24..800;
+        let best = lags.clone().map(matched).fold(0.0f32, f32::max);
+        lags.into_iter().find(|&lag| best > 1e-6 && matched(lag) >= 0.95 * best).map_or(0.0, |lag| RATE / lag as f32)
+    };
+    let mut p = Project::default();
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() }).unwrap();
+    p.channels[ch].settings.bend_range = 12.0;
+    let bare = p.clone();
+    // The take wrote the wheel, an octave up, into the channel's pitch curve.
+    let target = Target::ChannelPitch { channel: p.channels[ch].id };
+    p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 0.625)], ..Default::default() }];
+    let source = ClipSource::Automation { index: 0 };
+    p.clips = vec![Clip { track: 0, start: 0, len: 16 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE);
+    r.mode = PlayMode::Song;
+    r.play();
+    r.bend(ch, 1.0);
+    r.bend_written(ch, true);
+    r.render(&mut vec![0.0f32; 2 * 500]);
+    r.note_on(ch, 60, 1.0);
+    r.render(&mut vec![0.0f32; 2 * 2000]);
+    // Undone, the curve is gone and the wheel is still up: the held note stays an octave up.
+    r.set_project(Arc::new(bare));
+    let mut out = vec![0.0f32; 2 * 4000];
+    out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+    let heard = pitch(&out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>());
+    let octave = 2.0 * 261.63;
+    assert!((heard - octave).abs() < 0.05 * octave, "{heard} Hz, not an octave up");
+}
+
+#[test]
+fn a_held_note_follows_its_channels_pitch_from_one_end_of_its_range_to_the_other() {
+    use super::voice::HeldPitch;
+    const RATE: f32 = 48000.0;
+    // Struck with the channel 26 semitones down, then taken 26 up: 52 semitones in all.
+    let held = |kind: PluginKind, key: u8, from: f32, to: f32| {
+        let mut p = Project::default();
+        let mut plugin = Plugin { sample: "kit".into(), samples: vec!["kit".into(); 16], ..Plugin::new(kind) };
+        if kind == PluginKind::ToneGen {
+            plugin.set(loopcraft_project::tone_gen::SIGNAL, 3.0);
+        }
+        let ch = p.add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        let target = Target::ChannelPitch { channel: p.channels[ch].id };
+        p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, from)], ..Default::default() }];
+        let source = ClipSource::Automation { index: 0 };
+        p.clips = vec![Clip { track: 0, start: 0, len: 16 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+        let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(super::tests::kit()), RATE);
+        r.mode = PlayMode::Song;
+        r.play();
+        r.render(&mut vec![0.0f32; 2 * 500]);
+        r.note_on(ch, key, 1.0);
+        r.render(&mut vec![0.0f32; 2 * 500]);
+        p.automation[0].points = vec![loopcraft_project::AutoPoint::at(0, to)];
+        r.set_project(Arc::new(p));
+        let mut out = vec![0.0f32; 2 * 4000];
+        out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+        out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>()
+    };
+    let pitch = |x: &[f32]| {
+        let matched = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f32>();
+        let lags = 24..800;
+        let best = lags.clone().map(matched).fold(0.0f32, f32::max);
+        lags.into_iter().find(|&lag| best > 1e-6 && matched(lag) >= 0.95 * best).map_or(0.0, |lag| RATE / lag as f32)
+    };
+    // (The curve's middle is the channel's own pitch; its ends are 48 semitones either way.)
+    let (down, up) = (0.5 - 26.0 / 96.0, 0.5 + 26.0 / 96.0);
+    // (The string of the Pluck, read many steps a frame this far above the key it was struck at,
+    // has no pitch this measure finds; the test below measures it up to two octaves.)
+    let speeds = |kind: &&PluginKind| kind.is_generator() && HeldPitch::of(**kind) == HeldPitch::Speeds && **kind != PluginKind::Pluck;
+    for &kind in PluginKind::ALL.iter().filter(speeds) {
+        let (struck, moved) = (pitch(&held(kind, 76, 0.5, 0.5)), pitch(&held(kind, 50, down, up)));
+        assert!(struck > 0.0 && (moved - struck).abs() <= 0.1 * struck, "{kind:?}: {moved} Hz, not {struck}");
+    }
+}
+
+#[test]
+fn every_built_in_instrument_takes_a_wheel_written_over_a_held_note_as_the_take_plays_it_back() {
+    use super::voice::HeldPitch;
+    // (Fine enough that a lag of whole frames tells an octave from a seventh.)
+    const RATE: f32 = 48000.0;
+    // A key held under a pitch curve at its middle; then, as a recording does, the wheel goes up a
+    // full octave and the curve takes the bend. Played back, the curve moves the held note alike.
+    let held = |kind: PluginKind, key: u8, written: bool| {
+        let mut p = Project::default();
+        let mut plugin = Plugin { sample: "kit".into(), samples: vec!["kit".into(); 16], ..Plugin::new(kind) };
+        // (The test tone's sine: its noise has no pitch to hear.)
+        if kind == PluginKind::ToneGen {
+            plugin.set(loopcraft_project::tone_gen::SIGNAL, 3.0);
+        }
+        let ch = p.add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        p.channels[ch].settings.bend_range = 12.0;
+        let target = Target::ChannelPitch { channel: p.channels[ch].id };
+        p.automation = vec![loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 0.5)], ..Default::default() }];
+        let source = ClipSource::Automation { index: 0 };
+        p.clips = vec![Clip { track: 0, start: 0, len: 16 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+        let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(super::tests::kit()), RATE);
+        r.mode = PlayMode::Song;
+        r.play();
+        r.render(&mut vec![0.0f32; 2 * 500]);
+        r.note_on(ch, key, 1.0);
+        r.render(&mut vec![0.0f32; 2 * 500]);
+        if written {
+            p.automation[0].points = vec![loopcraft_project::AutoPoint::at(0, 0.625)];
+            r.set_project(Arc::new(p));
+            r.bend(ch, 1.0);
+            r.bend_written(ch, true);
+        }
+        let mut out = vec![0.0f32; 2 * 4000];
+        out.chunks_mut(2 * 250).for_each(|block| r.render(block));
+        out.iter().step_by(2).skip(1000).copied().collect::<Vec<_>>()
+    };
+    // The pitch in Hz of a tone of any colour: its shortest lag that matches it nearly as well as
+    // the best one does (up to 2 kHz). 0 for silence.
+    let pitch = |x: &[f32]| {
+        let matched = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f32>();
+        let lags = 24..800;
+        let best = lags.clone().map(matched).fold(0.0f32, f32::max);
+        lags.into_iter().find(|&lag| best > 1e-6 && matched(lag) >= 0.95 * best).map_or(0.0, |lag| RATE / lag as f32)
+    };
+    for &kind in PluginKind::ALL.iter().filter(|kind| kind.is_generator()) {
+        // As high as the key an octave up, struck as it is; or as the key was.
+        let (from, up, to) = (pitch(&held(kind, 60, false)), pitch(&held(kind, 72, false)), pitch(&held(kind, 60, true)));
+        let like = |a: f32, b: f32| (a - b).abs() <= 0.1 * b;
+        match HeldPitch::of(kind) {
+            HeldPitch::Reads | HeldPitch::Speeds => assert!(up > from && like(to, up), "{kind:?} should go up with the wheel: {from} {up} {to}"),
+            HeldPitch::Keeps => assert!(like(to, from), "{kind:?} should keep its pitch: {from} {to}"),
+        }
     }
 }

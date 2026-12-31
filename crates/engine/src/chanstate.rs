@@ -24,11 +24,15 @@ pub const COMMANDS: &[Command] = &[
 ];
 
 /// Gives `dst` the sound of `src`. `dst` stays the channel it is: its id (and so its notes), its
-/// mixer track, mute, solo, rack group and the channels layered under it.
+/// mixer track, mute, solo, rack group, the keyboard it receives notes from and the channels
+/// layered under it. An installed plugin is loaded anew, in the state `src` has.
 fn adopt(dst: &mut Channel, src: Channel) {
     let layer = std::mem::take(&mut dst.settings.layer);
-    *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), ..src };
+    *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), input: dst.input.take(), ..src };
     dst.settings.layer = layer;
+    if let Some(hosted) = &mut dst.plugin.hosted {
+        hosted.uid = 0;
+    }
 }
 
 fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
@@ -38,11 +42,13 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = index(p, "channel", s.channel)?;
     let mut state = Channel::default();
-    adopt(&mut state, s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone());
+    let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let unkept = crate::hosting::copied(s, &mut src.plugin, "file");
+    adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
     // Atomic: a failed save never truncates the file that was there.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(json!({"path": path}))
+    Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
@@ -140,6 +146,34 @@ mod tests {
         }
         assert!(s.execute("channel.loadState", &json!({"path": dir.join("none.loopchan").to_str().unwrap()})).is_err());
         assert!(s.execute("channel.loadState", &json!({})).is_err() && s.execute("channel.saveState", &json!({"channel": 999, "path": path})).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_channel_state_leaves_the_keyboard_binding_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        run(&mut s, "channel.input", json!({"channel": 0, "port": "Keys A", "midiChannel": 1}));
+        run(&mut s, "channel.input", json!({"channel": 2, "port": "Pads B"}));
+        let (kick, clap) = (dir.join("kick.loopchan"), dir.join("clap.loopchan"));
+        run(&mut s, "channel.saveState", json!({"channel": 0, "path": kick.to_str().unwrap()}));
+        run(&mut s, "channel.saveState", json!({"channel": 1, "path": clap.to_str().unwrap()}));
+        assert!(!std::fs::read_to_string(&kick).unwrap().contains("\"input\""), "the binding is the project's, not the file's");
+
+        let pads = s.project.channels[2].input.clone();
+        assert!(pads.is_some());
+        run(&mut s, "channel.loadState", json!({"channel": 1, "path": kick.to_str().unwrap()}));
+        run(&mut s, "channel.loadState", json!({"channel": 2, "path": clap.to_str().unwrap()}));
+        assert_eq!((&s.project.channels[1].input, &s.project.channels[2].input), (&None, &pads));
+
+        // A file written before the binding was left out still loads, and the channel keeps its own.
+        let old = dir.join("old.loopchan");
+        std::fs::write(&old, r#"{"plugin": {"kind": "pluck"}, "input": {"port": "Keys A", "channel": 0}}"#).unwrap();
+        run(&mut s, "channel.loadState", json!({"channel": 1, "path": old.to_str().unwrap()}));
+        run(&mut s, "channel.loadState", json!({"channel": 2, "path": old.to_str().unwrap()}));
+        assert_eq!((&s.project.channels[1].input, &s.project.channels[2].input), (&None, &pads));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -273,6 +273,8 @@ pub struct State {
     pub show_envelope: bool,
     /// The gain envelope over the sample: (frame, decibels), in order. Applied with the edits.
     pub envelope: Vec<(usize, f32)>,
+    /// The file the gain envelope was drawn on: it goes when its channel does or plays another file.
+    pub envelope_file: Option<String>,
     /// Frames marked in the sample, in order.
     pub markers: Vec<usize>,
     /// The editor's own edits not yet applied, oldest first, and those undone, the next first.
@@ -287,7 +289,19 @@ pub struct State {
 impl State {
     /// The editor open on another sample: its own selection, view and marks, the same settings.
     fn on(&self, channel: Option<u32>, pad: usize) -> State {
-        State { channel, pad, selection: None, cursor: 0, zoom: 0.0, scroll: 0.0, envelope: Vec::new(), markers: Vec::new(), tempo: None, ..self.clone() }
+        State {
+            channel,
+            pad,
+            selection: None,
+            cursor: 0,
+            zoom: 0.0,
+            scroll: 0.0,
+            envelope: Vec::new(),
+            envelope_file: None,
+            markers: Vec::new(),
+            tempo: None,
+            ..self.clone()
+        }
     }
 }
 
@@ -322,6 +336,7 @@ impl Default for State {
             pencil: false,
             show_envelope: false,
             envelope: Vec::new(),
+            envelope_file: None,
             markers: Vec::new(),
             edits: Vec::new(),
             undone: Vec::new(),
@@ -463,6 +478,14 @@ pub(crate) fn check(s: &mut Session) {
         s.editing.work = None;
         mirror(s);
     }
+    // The gain envelope too, once its channel is gone or plays another file.
+    let editor = &s.view.audio_editor;
+    if !editor.envelope.is_empty() {
+        let file = s.editor_file();
+        if file.is_none() || editor.envelope_file.as_deref().is_some_and(|drawn| file != Some(drawn)) {
+            s.view.audio_editor.envelope.clear();
+        }
+    }
 }
 
 /// Starts the editor afresh on a sample whose file is in `paths`, as on another sample, and drops
@@ -489,6 +512,12 @@ impl Session {
         let editor = &self.view.audio_editor;
         let i = self.project.channels.iter().position(|c| Some(c.id) == editor.channel)?;
         audio(self, i, editor.pad).ok()
+    }
+
+    /// The file the editor is open on, as its channel plays it now.
+    pub fn editor_file(&self) -> Option<&str> {
+        let editor = &self.view.audio_editor;
+        self.project.channels.iter().find(|c| Some(c.id) == editor.channel).and_then(|c| file_of(&c.plugin, editor.pad))
     }
 
     /// Whether the editor has edits or a gain envelope not yet applied.
@@ -922,6 +951,7 @@ fn envelope(s: &mut Session, p: &Value) -> Result<Value> {
         (*at, *db) = ((*at).min(frames), db.clamp(-60.0, 12.0));
     }
     points.sort_by_key(|(at, _)| *at);
+    s.view.audio_editor.envelope_file = s.editor_file().map(str::to_string);
     s.view.audio_editor.envelope = points;
     Ok(json!({"points": s.view.audio_editor.envelope}))
 }

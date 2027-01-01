@@ -1507,8 +1507,13 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     let at = o.tick.min(MAX_TICK);
     let later = |tick: u32| at.saturating_add(tick).min(MAX_TICK);
 
-    // The signature first: bars are counted by it.
-    let ours = (project.beats_per_bar, project.beat_unit);
+    // The signature first: bars are counted by it. (The one in force where the file lands.)
+    let in_force = |project: &Project| {
+        let bars = project.bars();
+        let section = bars.at(at);
+        (section.beats, section.unit)
+    };
+    let ours = in_force(project);
     let mut signatures = smf.time_signatures.iter().map(|s| (s.tick, (u32::from(s.beats), s.unit))).peekable();
     // A file without a signature at its start is in 4/4 there; a later one is a change.
     let first = signatures.next_if(|(tick, _)| *tick == 0).map_or((4, 4), |(_, signature)| signature);
@@ -1519,7 +1524,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         r.warn(format!("the file is in {}/{}: the project stays in {}/{}", first.0, first.1, ours.0, ours.1));
     }
     // Where the file's signature changes, a signature marker changes the song's.
-    let mut last = (project.beats_per_bar, project.beat_unit);
+    let mut last = in_force(project);
     let (changes, odd): (Vec<_>, Vec<_>) = signatures.partition(|(_, signature)| fits(signature));
     r.lost("time signatures a project cannot keep", odd.len());
     let changes = changes.into_iter().filter(|(_, signature)| std::mem::replace(&mut last, *signature) != *signature);
@@ -1588,15 +1593,15 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     project.markers.sort_by_key(|m| m.tick);
     // A change the file makes off the bar line counts from the next one.
     project.settle_signatures();
-    let bar = project.bar_ticks().max(1);
     let bars = project.bars();
     // The song's tick `n` bars on from the bar `tick` is in: bars are counted from `origin`, and
-    // from each signature change after it, in the bar length in force there.
+    // from each signature change after it, in the bar length in force there. (A start and a
+    // length are each at most `MAX_TICK`, so an end past it is kept.)
     let bars_on = |origin: u32, mut tick: u32, mut n: u32| loop {
         let section = bars.at(tick);
         let (from, len) = (section.tick.max(origin), section.len.max(1));
         let line = from.saturating_add((tick.saturating_sub(from) / len).saturating_mul(len));
-        let ahead = line.saturating_add(n.saturating_mul(len)).min(MAX_TICK);
+        let ahead = line.saturating_add(n.saturating_mul(len));
         match bars.sections().map(|s| s.tick).find(|change| *change > tick && *change < ahead) {
             Some(change) => {
                 n = n.saturating_sub((change - line).div_ceil(len));
@@ -1610,7 +1615,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     };
     // From `origin` to the first bar line counted from it at or after `ticks` on: a bar at least.
     let whole_from = |origin: u32, ticks: u32| {
-        let tick = origin.saturating_add(ticks).min(MAX_TICK);
+        let tick = origin.saturating_add(ticks);
         let up = if bars_on(origin, tick, 0) < tick { bars_on(origin, tick, 1) } else { tick };
         up.max(bars_on(origin, origin, 1)).saturating_sub(origin)
     };
@@ -1713,7 +1718,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         made.tempo_changes = map.len() - 1;
         if let (true, Some(scale)) = (map.len() > 1, project.automation_scale(&Target::Tempo))
             && !steps(project, "Tempo".into(), Target::Tempo, map.into_iter().map(|(tick, bpm)| (tick, scale.level(bpm))).collect(), &|last| {
-                whole(end.max(last.saturating_add(bar)))
+                whole(end.max(last.saturating_add(bars.at(later(last)).len.max(1))))
             })
         {
             r.lost("tempo changes with no playlist track to play them on", made.tempo_changes);

@@ -1266,6 +1266,59 @@ fn patterns_of_so_many_bars_follow_the_file_s_signature_changes() {
 }
 
 #[test]
+fn an_import_counts_bars_in_the_signature_in_force_where_it_lands_and_ends() {
+    let dir = folder("bars-in-force");
+    // The tempo clip runs a bar of the signature in force past its last change: 3/4 from 768.
+    let file = Smf {
+        time_signatures: vec![TimeSignature { tick: 0, beats: 4, unit: 4 }, TimeSignature { tick: 768, beats: 3, unit: 4 }],
+        tempos: vec![Tempo { tick: 0, bpm: 120.0 }, Tempo { tick: 768, bpm: 100.0 }],
+        tracks: vec![Track { name: "Lead".into(), notes: vec![note(0, 800, 60, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "tail.mid", &file);
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "patterns": "one"}));
+    let lens: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.len, c.source.clone())).collect();
+    assert_eq!(lens, [(0, 1056, ClipSource::Pattern { index: 0 }), (0, 1056, ClipSource::Automation { index: 0 })]);
+
+    // Landing at the last tick a clip starts on, the clip keeps its bar.
+    let file = Smf {
+        tracks: vec![Track { name: "Far".into(), notes: vec![note(0, 48, 60, 100, 0), note(96, 48, 62, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "far.mid", &file);
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": path, "patterns": "one", "tick": MAX_TICK}));
+    let lens: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.len)).collect();
+    assert_eq!(lens, [(MAX_TICK, 384)]);
+
+    // A 4/4 project whose song opens in 3/4 keeps a file's change back to 4/4.
+    let file = Smf {
+        time_signatures: vec![TimeSignature { tick: 0, beats: 3, unit: 4 }, TimeSignature { tick: 576, beats: 4, unit: 4 }],
+        tracks: vec![Track {
+            name: "Turn".into(),
+            notes: [
+                (0..2).map(|bar| note(bar * 288, 96, 60 + bar as u8, 100, 0)).collect::<Vec<_>>(),
+                (0..4).map(|bar| note(576 + bar * 384, 96, 70 + bar as u8, 100, 0)).collect(),
+            ]
+            .concat(),
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "turn.mid", &file);
+    let mut s = Session::default();
+    Arc::make_mut(&mut s.project).markers.push(Marker::signature(0, 3, 4));
+    run(&mut s, "file.importMidi", json!({"path": path, "patterns": "perBars(2)", "tempo": false}));
+    let signatures: Vec<_> = s.project.markers.iter().filter(|m| m.kind == MarkerKind::Signature).map(|m| m.tick).collect();
+    assert_eq!(signatures, [0, 576]);
+    let starts: Vec<_> = s.project.clips.iter().map(|c| c.start).collect();
+    assert_eq!(starts, [0, 576, 1344]);
+    sound(&s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_file_goes_into_the_pattern_of_one_channel_whole_or_one_part_of_it() {
     let dir = folder("into");
     let path = saved(&dir, "song.mid", &song());

@@ -1315,6 +1315,27 @@ fn an_import_counts_bars_in_the_signature_in_force_where_it_lands_and_ends() {
     let starts: Vec<_> = s.project.clips.iter().map(|c| c.start).collect();
     assert_eq!(starts, [0, 576, 1344]);
     sound(&s);
+
+    // A file's change to the meter the song lands in is kept when the song's markers change it between.
+    let file = Smf {
+        time_signatures: vec![TimeSignature { tick: 0, beats: 4, unit: 4 }, TimeSignature { tick: 1536, beats: 3, unit: 4 }],
+        tracks: vec![Track {
+            name: "Between".into(),
+            notes: [0, 288, 576, 864, 1152, 1536, 1824, 2112].iter().map(|&tick| note(tick, 96, 60, 100, 0)).collect(),
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "between.mid", &file);
+    let mut s = Session::default();
+    let markers = &mut Arc::make_mut(&mut s.project).markers;
+    markers.extend([Marker::signature(0, 3, 4), Marker::signature(1152, 4, 4)]);
+    run(&mut s, "file.importMidi", json!({"path": path, "patterns": "perBars(1)", "tempo": false}));
+    let signatures: Vec<_> = s.project.markers.iter().filter(|m| m.kind == MarkerKind::Signature).map(|m| m.tick).collect();
+    assert_eq!(signatures, [0, 1152, 1536]);
+    let starts: Vec<_> = s.project.clips.iter().map(|c| c.start).collect();
+    assert_eq!(starts, [0, 288, 576, 864, 1152, 1536, 1824, 2112]);
+    sound(&s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

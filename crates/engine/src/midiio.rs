@@ -1524,10 +1524,21 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         r.warn(format!("the file is in {}/{}: the project stays in {}/{}", first.0, first.1, ours.0, ours.1));
     }
     // Where the file's signature changes, a signature marker changes the song's.
-    let mut last = in_force(project);
+    // (A change that would leave the song in the signature it is in there already is left out: the
+    // song's is the file's last change, or the project's, if one of its markers comes after that.)
+    let song = project.bars();
+    let mut last: Option<(u32, (u32, u32))> = None;
     let (changes, odd): (Vec<_>, Vec<_>) = signatures.partition(|(_, signature)| fits(signature));
     r.lost("time signatures a project cannot keep", odd.len());
-    let changes = changes.into_iter().filter(|(_, signature)| std::mem::replace(&mut last, *signature) != *signature);
+    let changes = changes.into_iter().filter(|&(tick, signature)| {
+        let (tick, section) = (later(tick), song.at(later(tick)));
+        let before = match last {
+            Some((ours, signature)) if ours >= section.tick => signature,
+            _ => (section.beats, section.unit),
+        };
+        last = Some((tick, signature));
+        before != signature
+    });
     let mut marks: Vec<Marker> = changes.map(|(tick, (beats, unit))| Marker::signature(tick, beats, unit)).collect();
     let named = |m: &midi::Marker| if m.name.is_empty() { "Marker".to_string() } else { m.name.chars().take(MAX_NAME).collect() };
     marks.extend(smf.markers.iter().map(|m| Marker { tick: m.tick, name: named(m), ..Marker::default() }));

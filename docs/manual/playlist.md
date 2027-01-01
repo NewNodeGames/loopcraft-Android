@@ -76,6 +76,8 @@ With any tool:
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
+  A paste lands at the playhead and keeps the clips' places among themselves. The topmost one goes
+  on the topmost selected clip's track; with no clip selected, on the track under the pointer.
   <kbd>Shift</kbd>+drag anywhere on the ruler to set the repeat spacing for the selected clips.
   For example, select a one-bar clip at bar 3, mark four bars elsewhere on the ruler, then press
   <kbd>Ctrl</kbd>+<kbd>B</kbd> twice. The copies start at bars 7 and 11.

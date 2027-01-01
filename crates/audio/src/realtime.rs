@@ -605,7 +605,8 @@ impl Renderer {
             let on = |track: usize, clip: usize| self.project.clips.get(clip).is_some_and(|c| c.track == track);
             for (track, (new, old)) in lanes.iter_mut().zip(&self.perform.lanes).enumerate() {
                 let playing = old.playing.filter(|play| on(track, play.clip));
-                *new = Lane { playing, queued: old.queued.filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))) };
+                *new = Lane { playing, ..Lane::default() };
+                new.wait_for(old.waits().filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))));
             }
             std::mem::swap(&mut self.perform.lanes, lanes);
         }

@@ -1088,7 +1088,7 @@ fn note_commands_that_change_nothing_leave_no_undo_step_and_no_unsaved_work() {
     let mut old = (*fresh).clone();
     old.patterns[0].notes.insert(id, Vec::new());
     assert!(Session::new(old.clone()).project.patterns[0].notes.is_empty());
-    s.replace_project(old, None);
+    s.replace_project(old, None).unwrap();
     assert!(s.project.patterns[0].notes.is_empty());
 }
 

@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text};
-use crate::{Error, PROJECT_EXTENSION, Result, Session, arrange, autosave, bounce, library, prefs};
+use crate::userfolder::UserFolder;
+use crate::{Error, PROJECT_EXTENSION, Result, Roots, Session, arrange, autosave, bounce, library, prefs};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.files", "File settings", "Options/File settings", "", "open? (toggles when omitted)", files),
@@ -47,7 +48,7 @@ pub const COMMANDS: &[Command] = &[
     }),
     cmd("playlist.group", "Group clips", "", "", "clips (indexes, two or more; with groups enabled they then act as one)", |s, p| regroup(s, p, true)),
     cmd("playlist.ungroup", "Ungroup clips", "", "", "clips (indexes)", |s, p| regroup(s, p, false)),
-    cmd("file.backups", "List backups", "", "", "", |_, _| Ok(json!({"folder": backup_folder(), "backups": backups()}))),
+    cmd("file.backups", "List backups", "", "", "", |s, _| Ok(json!({"folder": backup_folder(), "backups": backups_for(s.grants())?}))),
     no_history(cmd("file.restoreBackup", "Restore a backup", "", "", "name (a backup's file name: see file.backups)", restore)),
 ];
 
@@ -309,12 +310,23 @@ fn newest_first(a: &Backup, b: &Backup) -> std::cmp::Ordering {
     b.saved.cmp(&a.saved).then(b.seq.cmp(&a.seq)).then_with(|| a.project.cmp(&b.project))
 }
 
-/// The backups in the backup folder, newest first.
-pub fn backups() -> Vec<Backup> {
-    let Some(entries) = backup_folder().and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
-    let mut found: Vec<Backup> = entries.flatten().take(MAX_LISTED).filter_map(|e| parse(&e.file_name().to_string_lossy())).collect();
+/// The backups in `folder`, newest first.
+fn backups_in(folder: &UserFolder) -> Vec<Backup> {
+    let entries = folder.entries().into_iter().flatten().flatten().take(MAX_LISTED);
+    let mut found: Vec<Backup> = entries.filter_map(|path| parse(&path.file_name()?.to_string_lossy())).collect();
     found.sort_by(newest_first);
     found
+}
+
+/// [`backups_for`] the user.
+#[cfg(test)]
+pub(crate) fn backups() -> Vec<Backup> {
+    backups_for(None).unwrap_or_default()
+}
+
+/// The backups in the backup folder, newest first, where the `grants` let it be read.
+pub fn backups_for(grants: Option<&Roots>) -> Result<Vec<Backup>> {
+    backup_folder().map_or(Ok(Vec::new()), |folder| Ok(backups_in(&UserFolder::open(folder, grants)?)))
 }
 
 /// The list of the backups LoopCraft made, in the backup folder. Only those are ever removed, and
@@ -531,7 +543,7 @@ fn remove_backup(path: &Path) -> std::io::Result<()> {
 
 /// `path` as the file system names it, as far as it is there: the rest, not there yet, as spelled. A
 /// link to a file not there yet stands for that file, which a write through it creates.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for _ in 0..40 {
         let Ok(to) = std::fs::read_link(&path) else { break };
@@ -687,7 +699,9 @@ fn take_back(kept: &Made) -> std::result::Result<(), String> {
 /// the same second already there, so the newest always sorts first and none replaces another.
 fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::io::Result<String> {
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
-    let after = backups().into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
+    // LoopCraft's own look, for a name that is free: the answer tells no more of what is there.
+    let there = UserFolder::open(dir.to_path_buf(), None).map(|folder| backups_in(&folder)).unwrap_or_default();
+    let after = there.into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
     for seq in after..after.saturating_add(u64::from(MAX_BACKUPS)) {
         let name = backup_name(project, &saved, seq);
         let to = dir.join(&name);
@@ -751,14 +765,15 @@ impl AtomicFs for Replacing<'_> {
 
 /// Writes `json` as the project file at `path`, once the file it replaces is kept as a backup, and
 /// returns what `file.save` reports of that backup: its name (none for a first save), or why there
-/// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
+/// is none. A backup that fails is a warning, never a failed save, and so is one that may not be made
+/// (`allowed` says why). Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
-pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
+pub(crate) fn write_project(path: &str, json: &[u8], allowed: std::result::Result<(), String>) -> std::io::Result<Value> {
     let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
-    write_project_with(&fs, path, json)
+    write_project_with(&fs, path, json, allowed)
 }
 
-fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Result<Value> {
+fn write_project_with(fs: &Replacing, path: &str, json: &[u8], allowed: std::result::Result<(), String>) -> std::io::Result<Value> {
     let file = Path::new(path);
     if is_list(file) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
@@ -772,7 +787,8 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     let _turn = take_save_turn(file).map_err(refused)?;
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
-    let (kept, noted) = match if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) } {
+    let copy = || allowed.and_then(|()| make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)));
+    let (kept, noted) = match if replacing { copy() } else { Ok(None) } {
         Ok(Some((kept, noted))) => (Ok(Some(kept)), noted),
         Ok(None) => (Ok(None), None),
         Err(e) => (Err(e), None),
@@ -821,10 +837,15 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     // A name, never a path: nothing outside the backup folder is opened.
     let name = text(p, "name").filter(|name| is_backup_name(name));
     let name = name.ok_or_else(|| Error::BadParam("'name' (a backup's file name: see file.backups) is required".into()))?;
-    let path = backup_folder().map(|dir| dir.join(name)).filter(|path| path.is_file()).ok_or_else(|| Error::NotFound(format!("backup '{name}'")))?;
-    let bytes = crate::read_file(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let missing = || Error::NotFound(format!("backup '{name}'"));
+    let path = backup_folder().ok_or_else(missing)?.join(name);
+    s.may_read(&path)?;
+    if !path.is_file() {
+        return Err(missing());
+    }
+    let bytes = s.read_file(&path)?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
-    let warnings = s.replace_project(project, None);
+    let warnings = s.replace_project(project, None)?;
     // Untitled and unsaved: saving asks where to, so it cannot silently replace the file it is a copy of.
     s.dirty = true;
     Ok(json!({"warnings": warnings}))
@@ -1596,12 +1617,12 @@ pub(crate) mod tests {
             Err(std::io::Error::other("refused"))
         };
         let fs = Replacing { replaced: Cell::new(false), rename: &refuse, sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
-        assert!(write_project_with(&fs, path, b"mine").is_err());
+        assert!(write_project_with(&fs, path, b"mine", Ok(())).is_err());
         assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("theirs", vec!["their autosave".to_string()]));
         // One that fails after that leaves the version it replaced in its backup.
         let fail = |_: &Path| Err(std::io::Error::other("not flushed"));
         let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &fail, written: &|| {} };
-        let failed = write_project_with(&fs, path, b"mine!!");
+        let failed = write_project_with(&fs, path, b"mine!!", Ok(()));
         if cfg!(unix) {
             assert!(failed.is_err());
         }
@@ -1639,10 +1660,10 @@ pub(crate) mod tests {
                         }
                     };
                     let fs = Replacing { replaced: Cell::new(false), rename: &slow, sync_dir: &|dir| RealFs.sync_dir(dir), written: &late };
-                    write_project_with(&fs, path, b"first").unwrap();
+                    write_project_with(&fs, path, b"first", Ok(())).unwrap();
                 });
                 paused.recv().unwrap();
-                write_project(path, b"second").unwrap()
+                write_project(path, b"second", Ok(())).unwrap()
             });
             let case = format!("keeping {keep}, from {start:?}, paused at the rename {at_rename}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "second", "{case}");
@@ -1673,7 +1694,7 @@ pub(crate) mod tests {
             let case = format!("keeping {keep}, backups in {backups:?}, data in {}", data.display());
             run(s, "options.set", json!({"backups_keep": keep, "backup_folder": backups}));
             crate::autosave::set_data_dir(data.clone());
-            let refused = write_project(path, b"refused");
+            let refused = write_project(path, b"refused", Ok(()));
             crate::autosave::set_data_dir(ours.clone());
             assert!(refused.is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "{case}");
             assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine().len(), elsewhere.exists()), ("second", 0, false), "{case}");
@@ -1692,7 +1713,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&lock);
         std::fs::create_dir_all(&lock).unwrap();
         for (at, was) in [(&file, "second"), (&in_listed, "before")] {
-            assert!(write_project(at.to_str().unwrap(), b"refused").is_err(), "{}", at.display());
+            assert!(write_project(at.to_str().unwrap(), b"refused", Ok(())).is_err(), "{}", at.display());
             assert_eq!(std::fs::read_to_string(at).unwrap(), was);
             assert_eq!(mine(), kept);
             assert!(!backups().iter().any(|b| b.project == "listed-test"));
@@ -1707,7 +1728,7 @@ pub(crate) mod tests {
                 assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
             };
             fifo(&lock);
-            assert!(write_project(path, b"refused").is_err());
+            assert!(write_project(path, b"refused", Ok(())).is_err());
             assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine()), ("second", kept.clone()));
             std::fs::remove_file(&lock).unwrap();
             fifo(&folder.join(TURN));
@@ -1719,7 +1740,7 @@ pub(crate) mod tests {
             for (lock, saving) in [(lock.clone(), true), (folder.join(TURN), false)] {
                 std::os::unix::fs::symlink(&outside, &lock).unwrap();
                 let refused =
-                    if saving { write_project(path, b"refused").is_err() } else { keep_backup(path, |part| std::fs::write(part, "refused")).is_err() };
+                    if saving { write_project(path, b"refused", Ok(())).is_err() } else { keep_backup(path, |part| std::fs::write(part, "refused")).is_err() };
                 assert!(refused, "{}", lock.display());
                 assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine(), outside.exists()), ("second", kept.clone(), false));
                 std::fs::remove_file(&lock).unwrap();
@@ -1727,7 +1748,7 @@ pub(crate) mod tests {
             // The save locks are in a folder of the user's own, made so again when others may use it.
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&saving, std::fs::Permissions::from_mode(0o777)).unwrap();
-            write_project(path, b"second").unwrap();
+            write_project(path, b"second", Ok(())).unwrap();
             assert_eq!(std::fs::metadata(&saving).unwrap().permissions().mode() & 0o777, 0o700);
         }
         for name in mine() {
@@ -1778,7 +1799,7 @@ pub(crate) mod tests {
                 });
                 rotating.recv().unwrap();
                 std::fs::remove_file(&over_it).unwrap();
-                write_project(to.to_str().unwrap(), b"saved over").unwrap();
+                write_project(to.to_str().unwrap(), b"saved over", Ok(())).unwrap();
             });
             assert_eq!(std::fs::read_to_string(&over_it).unwrap(), "saved over", "linked {linked}");
             if linked {

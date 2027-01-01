@@ -1185,6 +1185,7 @@ impl Bodies<'_> {
 
 impl DockPanels<Panel> for Bodies<'_> {
     fn body(&mut self, panel: &Panel, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+        self.app.follow_user_in(ui);
         let (part, surface, pad) = match panel {
             Panel::Browser => (Some(theme::Part::Tree), SurfaceKind::Background, Pad::None),
             Panel::Playlist | Panel::PianoRoll => (None, SurfaceKind::Canvas, Pad::Control),

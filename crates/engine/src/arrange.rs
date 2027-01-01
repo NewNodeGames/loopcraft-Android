@@ -2761,7 +2761,7 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"track": 0, "pattern": 1, "start": 0}));
         run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
         let saved = (*s.project).clone();
-        s.replace_project(saved, None);
+        s.replace_project(saved, None).unwrap();
         for command in ["playlist.pasteClips", "playlist.pasteTime"] {
             let result = run(&mut s, command, json!({"at": 0}));
             let pasted = result["clips"][0].as_u64().unwrap() as usize;

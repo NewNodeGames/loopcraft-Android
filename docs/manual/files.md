@@ -56,7 +56,8 @@ goes into the user data folder instead, so save early.
   removes it. If it is still there at the next start, LoopCraft offers to recover it. Closing that
   question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
   Each open window keeps a copy of its own. When several are left, each start offers the newest;
-  the copy of a window that is still open is never offered, nor discarded from another window.
+  the copy of a window that is still open is never offered, nor discarded from another window,
+  on a file system that can lock files (on one that cannot, as some network shares, it can be).
 
 ## Demo songs
 

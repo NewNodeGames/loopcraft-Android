@@ -26,16 +26,9 @@ pub const COMMANDS: &[Command] = &[
         let warnings = s.replace_project(project, None);
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
         s.dirty = true;
-        // It becomes this session's copy, unless another running session took it first (then this
-        // one writes a copy of its own) or its lock cannot be had (then it is adopted as before).
-        let adopted = if own {
-            Some(lock)
-        } else {
-            match path.as_deref().map(hold) {
-                Some(Ok(None)) => None,
-                held => Some(held.and_then(std::io::Result::ok).flatten()),
-            }
-        };
+        // It becomes this session's copy, unless another running session took it first or its lock
+        // file cannot be opened: then this one writes a copy of its own, and says why it cannot.
+        let adopted = if own { Some(lock) } else { path.as_deref().and_then(|path| hold(path).ok().flatten()).map(Some) };
         if let Some(lock) = adopted {
             (s.autosaved, s.copy, s.copy_lock) = (Some(s.revision), path, lock);
         }
@@ -44,12 +37,18 @@ pub const COMMANDS: &[Command] = &[
     cmd("file.discardRecovery", "Discard recovered work", "", "", "", |s, _| {
         if let Some(path) = s.recovery_copy() {
             // This session's next copy finds itself a name again: another may have taken this one.
+            // The lock is let go only once the copy is gone: no other session adopts it meanwhile.
             if s.copy.as_ref() == Some(&path) {
-                (s.copy, s.copy_lock) = (None, None);
+                s.copy = None;
+                let _lock = s.copy_lock.take();
                 remove(&path);
-            } else if !is_live(&path) {
-                // Another running session's copy is not work left behind: it stays.
-                remove(&path);
+            } else {
+                match hold(&path) {
+                    // Another running session's copy is not work left behind: it stays.
+                    Ok(None) => {}
+                    // No session can hold a lock file that cannot be opened.
+                    Ok(Some(_)) | Err(_) => remove(&path),
+                }
             }
         }
         Ok(Value::Null)

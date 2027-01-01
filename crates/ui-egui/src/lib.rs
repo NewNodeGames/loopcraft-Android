@@ -4590,12 +4590,14 @@ mod tests {
         let app = rig.app();
         assert!(!rig.has("confirm.save") && app.session.editor_pending() && app.session.path.as_deref() == Some(song.as_str()), "{}", app.status);
         assert!(app.status.contains("recordings"), "{}", app.status);
-        // Don't Save still lets them go.
-        rig.h.state_mut().invoke_with("file.new", json!({}));
+        // Don't Save still lets them go, even back into the saved project, whose channel and
+        // sample are the ones they were made on.
+        rig.h.state_mut().invoke_with("file.revert", json!({}));
         rig.frames(2);
         rig.click("confirm.dontSave");
         let app = rig.app();
-        assert!(app.session.path.is_none() && !app.session.editor_pending(), "{}", app.status);
+        assert!(app.session.path.as_deref() == Some(song.as_str()) && !app.session.editor_pending(), "{}", app.status);
+        assert!(!played(&rig).contains("tone edit ") && app.session.editor_audio().is_some_and(|buf| buf.frames() > 8000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -418,6 +418,11 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 }
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
+                // Edits that could not be applied go too: a project opened with the same channel
+                // and sample would otherwise find them still in the editor.
+                if app.session.editor_pending() {
+                    app.exec("audio.revert", json!({}));
+                }
                 app.pending.confirmed = true;
                 app.invoke_with(&id, params);
             }

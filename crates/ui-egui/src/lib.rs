@@ -1444,6 +1444,9 @@ impl LoopcraftApp {
                 self.pending.request_exit(let_go);
             }
             "edit.cut" => self.piano.selected.clear(),
+            "tools.dumpScoreLog" if result.as_ref().is_some_and(|r| r["truncated"] == true) => {
+                self.notice = "The score log was full: the oldest notes of that time are lost".into();
+            }
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
                 self.notice = label.map_or("Nothing has been tweaked yet".into(), |l| {

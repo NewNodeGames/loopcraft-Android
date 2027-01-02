@@ -1485,7 +1485,8 @@ fn piano_keeps_stereo_reflections_at_high_sample_rates_and_sounds_after_downward
         assert!(rms(&diff) > 1e-4, "left and right soundboard reflections must differ at {rate} Hz: {}", rms(&diff));
     }
 
-    // At 8 kHz, key 108 starts above Nyquist (4186 Hz); bending down an octave brings the fundamental in range.
+    // At 8 kHz, key 108 starts above Nyquist (4186 Hz): a 0.5-semitone downward bend stays above
+    // Nyquist and must remain silent, while a full octave downward bend must land near 2093 Hz.
     let mut p = Project::default();
     p.channels[0].plugin = Plugin::new(PluginKind::Piano);
     p.channels[0].plugin.set(piano::HAMMER, 0.0);
@@ -1495,10 +1496,20 @@ fn piano_keeps_stereo_reflections_at_high_sample_rates_and_sounds_after_downward
     let mut silent = vec![0.0; 2 * 512];
     r.render(&mut silent);
     assert!(rms(&silent) < 1e-5, "above Nyquist before bend");
+    r.bend(0, -0.5 / 12.0);
+    // Let the renderer's per-block bend glide settle before checking silence and pitch.
+    r.render(&mut [0.0; 2 * 64]);
+    let mut still_above = vec![0.0; 2 * 512];
+    r.render(&mut still_above);
+    assert!(rms(&still_above) < 1e-5, "0.5-semitone bend stays above Nyquist: {}", rms(&still_above));
     r.bend(0, -1.0);
+    r.render(&mut [0.0; 2 * 64]);
     let mut bent = vec![0.0; 2 * 2048];
     r.render(&mut bent);
     assert!(rms(&bent) > 1e-3, "downward bend should recover the note: {}", rms(&bent));
+    let left: Vec<f32> = bent.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+    let peak = (1950u32..=2150).max_by(|a, b| windowed_level_at(&left, *a as f32, 8000.0).total_cmp(&windowed_level_at(&left, *b as f32, 8000.0)));
+    assert!(peak.is_some_and(|hz| hz.abs_diff(2093) <= 5), "expected ~2093 Hz after octave bend, got {peak:?}");
 }
 
 #[test]

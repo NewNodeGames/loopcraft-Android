@@ -199,7 +199,9 @@ impl Partials {
         Partials {
             partials,
             count: shape.harmonics,
-            inc: inc.clamp(0.0, 0.5),
+            // Keep the unclamped fundamental ratio (Nyquist is enforced in `tune`/`tune_piano`) so
+            // notes started above Nyquist stay silent until bent below it and bend to the true pitch.
+            inc: if inc.is_finite() { inc.max(0.0) } else { 0.0 },
             // No note is bent to nothing, so the first block tunes the partials.
             bend: 0.0,
             unison_flat: 1.0,

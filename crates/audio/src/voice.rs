@@ -1580,7 +1580,7 @@ impl Source {
                 });
             }
             Source::Additive(partials) => partials.next(bend, env),
-            Source::Piano(partials, strike) => strike.next(partials, bend)?,
+            Source::Piano(partials, strike) => return strike.next(partials, bend),
             Source::Font(layers) => {
                 let (mut l, mut r, mut sounding) = (0.0, 0.0, false);
                 for layer in layers.iter_mut() {

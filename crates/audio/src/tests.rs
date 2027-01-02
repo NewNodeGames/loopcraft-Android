@@ -1417,6 +1417,102 @@ fn piano_notes_overlap_repeat_and_release_on_their_own() {
 }
 
 #[test]
+fn piano_unison_strings_add_stereo_shimmer_without_mono_cancellation() {
+    // Middle C has stereo soundboard reflections and unison shimmer: attack starts coherent mono,
+    // stereo-to-mono ratio grows as the triple-string choir drifts apart, and mono stays strong.
+    let stereo = kit_voice(PluginKind::Piano, &[], (60, 1.0, 0.0), f64::INFINITY, 2 * 44100);
+    assert!((stereo[0].0 - stereo[0].1).abs() < 1e-6);
+    let side_early = rms(&stereo[..441].iter().map(|(l, r)| l - r).collect::<Vec<_>>());
+    let mid_early = rms(&stereo[..441].iter().map(|(l, r)| 0.5 * (l + r)).collect::<Vec<_>>());
+    let side_late = rms(&stereo[44100..66150].iter().map(|(l, r)| l - r).collect::<Vec<_>>());
+    let mid_late = rms(&stereo[44100..66150].iter().map(|(l, r)| 0.5 * (l + r)).collect::<Vec<_>>());
+    assert!(side_late / mid_late > side_early / mid_early, "width grows: early={} late={}", side_early / mid_early, side_late / mid_late);
+    assert!(mid_late > 0.02 && mid_late > side_late, "mono sum stays strong: mid={mid_late} side={side_late}");
+    // Deep bass below D2 uses a single wound string with no unison beating; its steady tail keeps a constant pan.
+    let bass = kit_voice(PluginKind::Piano, &[], (33, 1.0, 0.0), f64::INFINITY, 44100);
+    let side_bass_early = rms(&bass[10000..15000].iter().map(|(l, r)| l - r).collect::<Vec<_>>())
+        / rms(&bass[10000..15000].iter().map(|(l, r)| 0.5 * (l + r)).collect::<Vec<_>>());
+    let side_bass_late = rms(&bass[30000..35000].iter().map(|(l, r)| l - r).collect::<Vec<_>>())
+        / rms(&bass[30000..35000].iter().map(|(l, r)| 0.5 * (l + r)).collect::<Vec<_>>());
+    assert!((side_bass_early - side_bass_late).abs() < 0.03, "single bass string width stays steady: {side_bass_early} vs {side_bass_late}");
+}
+
+#[test]
+fn piano_partials_decay_faster_higher_up_and_attack_has_woody_weight() {
+    let x = piano_voice(&[], 60, 1.0, f64::INFINITY, 3 * 44100);
+    let early = &x[220..220 + 8192];
+    let late = &x[88200..88200 + 8192];
+    let f1 = 261.63;
+    let h1_drop = windowed_level_at(late, f1, SR) / windowed_level_at(early, f1, SR);
+    let h4_drop = windowed_level_at(late, f1 * 4.0, SR) / windowed_level_at(early, f1 * 4.0, SR);
+    assert!(h4_drop < 0.5 * h1_drop, "4th partial should decay faster than fundamental: h1={h1_drop} h4={h4_drop}");
+    // With Hammer on vs off, the first 25 ms gains both low woody thump and crisp felt energy.
+    let dry = piano_voice(&[(piano::HAMMER, 0.0)], 60, 1.0, f64::INFINITY, 2205);
+    let wet = piano_voice(&[(piano::HAMMER, 1.0)], 60, 1.0, f64::INFINITY, 2205);
+    let diff: Vec<f32> = wet.iter().zip(&dry).map(|(w, d)| w - d).collect();
+    assert!(windowed_level_at(&diff[..1100], 150.0, SR) > 0.005, "wooden thump energy in low-mid attack");
+}
+
+#[test]
+fn piano_bass_has_rich_overtones_and_soundboard_reflections_stay_linear() {
+    // Low C2 (65.41 Hz) should have a strong 2nd and 3rd harmonic rather than sounding like a bare sine.
+    let bass = piano_voice(&[], 36, 1.0, f64::INFINITY, 44100);
+    let steady = &bass[4410..4410 + 16384];
+    let f1 = 65.41;
+    let h1 = windowed_level_at(steady, f1, SR);
+    let h2 = windowed_level_at(steady, f1 * 2.0, SR);
+    let h3 = windowed_level_at(steady, f1 * 3.0, SR);
+    assert!(h2 > 0.5 * h1 && h3 > 0.3 * h1, "bass harmonics h1={h1} h2={h2} h3={h3}");
+    // A hard strike starts slightly sharp of its settled pitch due to string-tension pitch drop,
+    // and settles cleanly onto 440 Hz once the transient finishes.
+    let a4 = piano_voice(&[], 69, 1.0, f64::INFINITY, 44100);
+    let settled =
+        (435u32..=445).max_by(|a, b| windowed_level_at(&a4[8820..25204], *a as f32, SR).total_cmp(&windowed_level_at(&a4[8820..25204], *b as f32, SR)));
+    assert!(settled.is_some_and(|hz| hz.abs_diff(440) <= 1), "{settled:?}");
+}
+
+#[test]
+fn piano_keeps_stereo_reflections_at_high_sample_rates_and_sounds_after_downward_bend() {
+    // Isolate Soundboard::process with identical L/R impulse input so unequal key panning cannot mask mono reflections.
+    for rate in [192_000.0_f32, 384_000.0] {
+        let mut board = crate::additive::Soundboard::new(rate);
+        let mut diff = Vec::with_capacity(5000);
+        for i in 0..5000 {
+            let dry = if i == 0 { 1.0 } else { 0.0 };
+            let (l, r) = board.process(dry, dry);
+            diff.push(l - r);
+        }
+        assert!(rms(&diff) > 1e-4, "left and right soundboard reflections must differ at {rate} Hz: {}", rms(&diff));
+    }
+
+    // At 8 kHz, key 108 starts above Nyquist (4186 Hz): a 0.5-semitone downward bend stays above
+    // Nyquist and must remain silent, while a full octave downward bend must land near 2093 Hz.
+    let mut p = Project::default();
+    p.channels[0].plugin = Plugin::new(PluginKind::Piano);
+    p.channels[0].plugin.set(piano::HAMMER, 0.0);
+    p.channels[0].settings.bend_range = 12.0;
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.note_on(0, 108, 1.0);
+    let mut silent = vec![0.0; 2 * 512];
+    r.render(&mut silent);
+    assert!(rms(&silent) < 1e-5, "above Nyquist before bend");
+    r.bend(0, -0.5 / 12.0);
+    // Let the renderer's per-block bend glide settle before checking silence and pitch.
+    r.render(&mut [0.0; 2 * 64]);
+    let mut still_above = vec![0.0; 2 * 512];
+    r.render(&mut still_above);
+    assert!(rms(&still_above) < 1e-5, "0.5-semitone bend stays above Nyquist: {}", rms(&still_above));
+    r.bend(0, -1.0);
+    r.render(&mut [0.0; 2 * 64]);
+    let mut bent = vec![0.0; 2 * 2048];
+    r.render(&mut bent);
+    assert!(rms(&bent) > 1e-3, "downward bend should recover the note: {}", rms(&bent));
+    let left: Vec<f32> = bent.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+    let peak = (1950u32..=2150).max_by(|a, b| windowed_level_at(&left, *a as f32, 8000.0).total_cmp(&windowed_level_at(&left, *b as f32, 8000.0)));
+    assert!(peak.is_some_and(|hz| hz.abs_diff(2093) <= 5), "expected ~2093 Hz after octave bend, got {peak:?}");
+}
+
+#[test]
 fn soundfont_plays_the_region_of_the_key_at_its_pitch_and_loops_while_held() {
     let font = |set: &[(usize, f32)], note: (u8, f32, f32), gate: f64| kit_voice(PluginKind::SoundFont, set, note, gate, 44100);
     let cycles = |x: &[(f32, f32)]| x.windows(2).filter(|w| w[0].0 < 0.0 && w[1].0 >= 0.0).count();

@@ -718,7 +718,8 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
         crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     if let Some(sample) = text(p, "sample") {
-        plugin.sample = sample.to_string();
+        // (As channel.sample: the file plays as it comes, not through a preset's region of another.)
+        (plugin.sample, plugin.part) = (sample.to_string(), None);
         plugin.let_in(sample);
     }
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();

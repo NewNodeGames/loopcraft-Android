@@ -430,8 +430,15 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
 }
 
 /// A project to step back or on to, its label, whether it put tracks elsewhere, its patterns' ids
-/// and the mixer track selected in it.
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>, usize);
+/// and the selection on either side of the step.
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>, HistorySelection);
+
+#[derive(Clone, Copy)]
+struct HistorySelection {
+    pattern: usize,
+    insert: usize,
+    leaving_pattern: usize,
+}
 
 /// The folders that the control request `p` is held to.
 pub fn grants_in(p: &Value) -> std::result::Result<Roots, String> {
@@ -982,16 +989,26 @@ impl Session {
     pub(crate) fn step_history(&mut self, back: bool) -> Result<bool> {
         self.may_step(back, 1)?;
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids, insert)) = from.pop() else { return Ok(false) };
+        let Some((mut p, label, moves_tracks, ids, saved)) = from.pop() else { return Ok(false) };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        let pattern = self.pattern;
+        if self.pattern_ids != ids {
+            // Restore the edit's selection, unless the user has since chosen another pattern.
+            // Follow that choice by id if it still exists on the other side of the step.
+            self.pattern = if pattern == saved.leaving_pattern {
+                saved.pattern
+            } else {
+                self.pattern_ids.get(pattern).and_then(|id| ids.iter().position(|other| other == id)).unwrap_or(saved.pattern)
+            };
+        }
         // A step that moved, added or deleted mixer tracks selects the track the user had chosen
         // in the state it goes to: the same place may hold another track there.
         let instances = |project: &Project| project.mixer.iter().map(|t| t.instance).collect::<Vec<_>>();
-        let selected = self.insert;
+        let selected = HistorySelection { pattern, insert: self.insert, leaving_pattern: self.pattern };
         if instances(&self.project) != instances(&p) {
-            self.insert = insert;
+            self.insert = saved.insert;
         }
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
@@ -1448,7 +1465,8 @@ impl Session {
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, selected.2));
+                    let selection = HistorySelection { pattern: selected.0, insert: selected.2, leaving_pattern: self.pattern };
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, selection));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
@@ -1560,6 +1578,49 @@ pub fn memory_mb() -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let kb: f64 = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
     Some(kb / 1024.0)
+}
+
+#[test]
+fn undo_and_redo_keep_the_selected_pattern() {
+    for (id, params) in [
+        ("pattern.remove", json!({"pattern": 0})),
+        ("pattern.remove", json!({"pattern": 3})),
+        ("pattern.moveUp", json!({})),
+        ("pattern.moveDown", json!({})),
+        ("pattern.move", json!({"to": 0})),
+        ("pattern.insert", json!({"pattern": 0})),
+        ("pattern.add", json!({})),
+        ("script.run", json!({"text": "pattern.add"})),
+    ] {
+        let mut s = Session::default();
+        s.execute("file.openDemo", &json!({})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "pattern"})).unwrap();
+        s.execute("pattern.select", &json!({"pattern": 3})).unwrap();
+        let selection = |s: &Session| (s.pattern, s.project.patterns[s.pattern].name.clone(), s.play_mode());
+        let before = selection(&s);
+        s.execute(id, &params).unwrap();
+        let after = selection(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(selection(&s), before, "undo {id} {params}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(selection(&s), after, "redo {id} {params}");
+    }
+}
+
+#[test]
+fn history_follows_a_pattern_chosen_after_the_edit() {
+    let mut s = Session::default();
+    s.execute("file.openDemo", &json!({})).unwrap();
+    s.execute("pattern.remove", &json!({"pattern": 0})).unwrap();
+    s.execute("pattern.select", &json!({"pattern": 2})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 3);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 2);
+    s.execute("transport.tempo", &json!({"bpm": 137})).unwrap();
+    s.execute("pattern.select", &json!({"pattern": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 1);
 }
 
 #[cfg(test)]

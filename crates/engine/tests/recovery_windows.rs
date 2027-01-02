@@ -88,6 +88,60 @@ fn a_copy_whose_lock_cannot_be_looked_at_is_neither_offered_nor_discarded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Windows answer late about a copy that another window recovered and holds, as it could write no
+/// copy of its own: none removes it or takes it for its own.
+#[test]
+fn a_late_answer_leaves_a_copy_another_window_holds() {
+    scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    autosave::set_data_dir(dir.clone());
+    drop(working(181.0));
+    let source = copies(&dir).pop().unwrap();
+    let mut windows: Vec<Session> = (0..4).map(|_| Session::default()).collect();
+    for window in &mut windows {
+        assert_eq!(window.offer_recovery().map(|(p, _)| p.tempo), Some(181.0));
+    }
+    let [first, second, discards, recovers] = &mut windows[..] else { unreachable!() };
+
+    // Nothing can be written where copies go: both that recover keep working without a new copy.
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    autosave::set_data_dir(blocked.clone());
+    for window in [&mut *first, &mut *second] {
+        let warnings = window.execute("file.recover", &json!({})).unwrap()["warnings"].to_string();
+        assert!(warnings.contains("no new recovery copy"), "{warnings}");
+    }
+    autosave::set_data_dir(dir.clone());
+    // The second has a copy of its own once it can, and goes on without touching the first's.
+    assert!(second.autosave().unwrap());
+    assert!(source.exists() && copies(&dir).len() == 2, "the first window's copy stays");
+    second.clear_autosave();
+    assert!(source.exists());
+    // A late Discard, and a late Recover that writes a copy of its own, leave it too.
+    discards.execute("file.discardRecovery", &json!({})).unwrap();
+    recovers.execute("file.recover", &json!({})).unwrap();
+    assert!(source.exists() && copies(&dir).len() == 2);
+    recovers.clear_autosave();
+    assert_eq!(copies(&dir), std::slice::from_ref(&source));
+    windows.clear();
+
+    // A copy whose lock can't be looked at since it was offered stays as well.
+    drop(working(182.0));
+    let mut late = Session::default();
+    assert_eq!(late.offer_recovery().map(|(p, _)| p.tempo), Some(182.0));
+    let left = copies(&dir).into_iter().find(|path| *path != source).unwrap();
+    std::fs::create_dir(left.with_extension("lock")).unwrap();
+    late.execute("file.discardRecovery", &json!({})).unwrap();
+    assert!(left.exists());
+    std::fs::remove_dir(left.with_extension("lock")).unwrap();
+    for _ in 0..2 {
+        Session::default().execute("file.discardRecovery", &json!({})).unwrap();
+    }
+    assert!(copies(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One window answers late, after another recovered the same work, changed it, kept it in its own
 /// copy, and crashed.
 #[test]

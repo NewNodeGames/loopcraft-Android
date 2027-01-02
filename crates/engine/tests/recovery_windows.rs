@@ -131,6 +131,8 @@ fn a_late_answer_leaves_a_copy_another_window_holds() {
     let mut late = Session::default();
     assert_eq!(late.offer_recovery().map(|(p, _)| p.tempo), Some(182.0));
     let left = copies(&dir).into_iter().find(|path| *path != source).unwrap();
+    // The lock file stays with the copy of a window that ended; a folder takes its place.
+    std::fs::remove_file(left.with_extension("lock")).unwrap();
     std::fs::create_dir(left.with_extension("lock")).unwrap();
     late.execute("file.discardRecovery", &json!({})).unwrap();
     assert!(left.exists());

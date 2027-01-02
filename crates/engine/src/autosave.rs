@@ -54,7 +54,10 @@ pub const COMMANDS: &[Command] = &[
                 // at stays as it is, and the next timed copy is this session's own.
                 None => {
                     let lock = if copy.lock.is_some() { Ok(copy.lock.clone()) } else { hold(&copy.path) };
-                    if let Ok(lock) = lock {
+                    // Only while it still is what was offered: newer work in its place stays for others.
+                    if let Ok(lock) = lock
+                        && copy.is_unchanged().unwrap_or(false)
+                    {
                         s.copy = Some(RecoveryCopy { lock, ..copy });
                     }
                 }
@@ -146,15 +149,23 @@ pub(crate) struct RecoveryCopy {
 }
 
 /// The lock that tells other sessions a copy is a running session's, not work left behind. Its file
-/// goes with the copy, or with the session; a crash leaves the file, but no lock on it.
+/// goes with the copy; a crash, or a session that ends with its copy there, leaves the file, but no
+/// lock on it.
 pub(crate) struct Lock {
     path: PathBuf,
-    _file: File,
+    copy: PathBuf,
+    file: File,
 }
 
 impl Drop for Lock {
+    /// Another session may have the file open, about to lock it. While the copy is there, the file
+    /// stays, so that the lock that session gets is on the file every other session looks at.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Now, not when the file closes: a child process that is starting can share it a moment longer.
+        let _ = self.file.unlock();
+        if !self.copy.exists() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -167,12 +178,21 @@ fn lock_of(copy: &Path) -> PathBuf {
 /// copy is written all the same, and other sessions can offer it. An error when another session holds
 /// the lock (`WouldBlock`), or it can't be told whether one does.
 fn hold(copy: &Path) -> std::io::Result<Option<Arc<Lock>>> {
+    hold_by(copy, File::try_lock)
+}
+
+fn hold_by(copy: &Path, try_lock: impl Fn(&File) -> std::result::Result<(), std::fs::TryLockError>) -> std::io::Result<Option<Arc<Lock>>> {
     let path = lock_of(copy);
     let file = File::options().create(true).truncate(false).write(true).open(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(Arc::new(Lock { path, _file: file }))),
+    match try_lock(&file) {
+        Ok(()) => Ok(Some(Arc::new(Lock { path, copy: copy.to_path_buf(), file }))),
         Err(std::fs::TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
-        Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(None),
+        // No lock owns the file and no session can lock it: it goes, or each copy would leave one.
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            Ok(None)
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
@@ -813,6 +833,59 @@ mod tests {
         assert!(s.write_copy_with(|_| Ok(None)).unwrap());
         assert!(!last.exists() && tempo_kept(&s) == Some(92.0) && s.copy.as_ref().unwrap().lock.is_none());
         s.clear_autosave();
+        assert_eq!(copies(), 0);
+    }
+
+    /// On a file system that cannot lock, a copy is written and removed without leaving lock files.
+    #[test]
+    fn a_lock_that_cannot_be_taken_leaves_no_file() {
+        let dir = data_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = new_name(&dir);
+        let unsupported = |_: &File| Err(std::fs::TryLockError::Error(ErrorKind::Unsupported.into()));
+        assert!(hold_by(&path, unsupported).is_ok_and(|lock| lock.is_none()));
+        assert!(!lock_of(&path).exists());
+    }
+
+    /// A window that opened a copy's lock file before the copy's session ended locks the file that
+    /// every other window looks at, so the copy is its own and no other window offers or removes it.
+    #[test]
+    fn a_lock_taken_as_its_session_ends_is_the_one_others_see() {
+        let window = working(91.0);
+        let path = window.copy.clone().unwrap().path;
+        let opened = File::options().write(true).open(lock_of(&path)).unwrap();
+        // It ends with its copy there, as after an exit the user was not asked about.
+        drop(window);
+        opened.try_lock().unwrap();
+        assert!(is_live(&path) && newest(false).is_none());
+        assert!(hold(&path).is_err_and(|e| e.kind() == ErrorKind::WouldBlock));
+        drop(opened);
+        let mut next = Session::default();
+        assert_eq!(next.offer_recovery().unwrap().0.tempo, 91.0);
+        next.execute("file.discardRecovery", &json!({})).unwrap();
+        assert!(copies() == 0 && !lock_of(&path).exists());
+    }
+
+    /// Recovered work that gets no new copy adopts the one it came from only while that still holds
+    /// what was offered: newer work written there since stays for other windows to offer.
+    #[test]
+    fn recovered_work_adopts_no_copy_that_changed_since_it_was_offered() {
+        let mut crashed = working(91.0);
+        let path = crashed.copy.take().unwrap().path;
+        drop(crashed);
+        let mut late = Session::default();
+        assert_eq!(late.offer_recovery().unwrap().0.tempo, 91.0);
+        std::fs::write(&path, file_at(92.0)).unwrap();
+        let (dir, blocked) = (data_dir().unwrap(), data_dir().unwrap().join("blocked"));
+        std::fs::write(&blocked, b"").unwrap();
+        set_data_dir(blocked.clone());
+        late.execute("file.recover", &json!({})).unwrap();
+        set_data_dir(dir);
+        assert!(late.project.tempo == 91.0 && late.copy.is_none());
+        let mut fresh = Session::default();
+        assert_eq!(fresh.offer_recovery().unwrap().0.tempo, 92.0);
+        std::fs::remove_file(blocked).unwrap();
+        fresh.execute("file.discardRecovery", &json!({})).unwrap();
         assert_eq!(copies(), 0);
     }
 

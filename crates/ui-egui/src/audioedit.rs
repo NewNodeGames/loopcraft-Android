@@ -169,7 +169,13 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         state.envelope_file = app.session.editor_file().map(str::to_string);
     }
     if state != shown {
+        let envelope = std::mem::replace(&mut state.envelope, shown.envelope.clone());
         app.session.view.audio_editor = state;
+        if envelope != shown.envelope
+            && let Err(e) = app.session.draw_envelope(envelope)
+        {
+            app.status = e.to_string();
+        }
     }
     if !open {
         app.exec("audio.edit", json!({"open": false}));

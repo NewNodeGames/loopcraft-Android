@@ -1,7 +1,7 @@
 //! A window that starts while another is open does not take that window's recovery copy for work
 //! a crash left behind.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use loopcraft_engine::{Session, autosave, scope};
 use serde_json::json;
@@ -17,6 +17,15 @@ fn working(bpm: f64) -> Session {
 fn copies(dir: &PathBuf) -> Vec<PathBuf> {
     let files = std::fs::read_dir(dir).unwrap().flatten().map(|file| file.path());
     files.filter(|path| path.extension().is_some_and(|ext| ext == "loopproj")).collect()
+}
+
+/// Puts a folder where `copy`'s lock file is, so that no session can open it. The file is moved
+/// aside rather than removed: on Windows a file a session still has open keeps its name until it is
+/// closed, but a moved one gives its name up at once.
+fn make_lock_unopenable(copy: &Path) {
+    let lock = copy.with_extension("lock");
+    std::fs::rename(&lock, copy.with_extension("moved")).unwrap();
+    std::fs::create_dir(&lock).unwrap();
 }
 
 #[test]
@@ -70,8 +79,7 @@ fn a_copy_whose_lock_cannot_be_looked_at_is_neither_offered_nor_discarded() {
     let (copy, others) = copies(&dir).split_first().map(|(copy, others)| (copy.clone(), others.len())).unwrap();
     assert_eq!(others, 0);
     let lock = copy.with_extension("lock");
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::create_dir(&lock).unwrap();
+    make_lock_unopenable(&copy);
     let mut s = Session::default();
     assert!(s.offer_recovery().is_none(), "whose copy it is can't be told");
     s.execute("file.discardRecovery", &json!({})).unwrap();
@@ -132,8 +140,7 @@ fn a_late_answer_leaves_a_copy_another_window_holds() {
     assert_eq!(late.offer_recovery().map(|(p, _)| p.tempo), Some(182.0));
     let left = copies(&dir).into_iter().find(|path| *path != source).unwrap();
     // The lock file stays with the copy of a window that ended; a folder takes its place.
-    std::fs::remove_file(left.with_extension("lock")).unwrap();
-    std::fs::create_dir(left.with_extension("lock")).unwrap();
+    make_lock_unopenable(&left);
     late.execute("file.discardRecovery", &json!({})).unwrap();
     assert!(left.exists());
     std::fs::remove_dir(left.with_extension("lock")).unwrap();

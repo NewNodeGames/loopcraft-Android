@@ -1473,19 +1473,17 @@ fn piano_bass_has_rich_overtones_and_soundboard_reflections_stay_linear() {
 
 #[test]
 fn piano_keeps_stereo_reflections_at_high_sample_rates_and_sounds_after_downward_bend() {
-    // At 192 kHz, all six reflection taps exceed 511 samples and must stay distinct (not collapse to mono).
-    let rate = 192_000.0;
-    let frames = 4000;
-    let mut p = Project::default();
-    p.channels[0].plugin = Plugin::new(PluginKind::Piano);
-    p.channels[0].plugin.set(piano::HAMMER, 0.0);
-    p.channels[0].settings.bend_range = 12.0;
-    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
-    r.note_on(0, 33, 1.0); // single wound bass string below D2 so stereo difference comes from soundboard reflections
-    let mut out = vec![0.0; 2 * frames];
-    r.render(&mut out);
-    let diff = out.as_chunks::<2>().0.iter().map(|s| s[0] - s[1]).collect::<Vec<_>>();
-    assert!(rms(&diff) > 1e-4, "left and right soundboard reflections must differ at 192 kHz: {}", rms(&diff));
+    // Isolate Soundboard::process with identical L/R impulse input so unequal key panning cannot mask mono reflections.
+    for rate in [192_000.0_f32, 384_000.0] {
+        let mut board = crate::additive::Soundboard::new(rate);
+        let mut diff = Vec::with_capacity(5000);
+        for i in 0..5000 {
+            let dry = if i == 0 { 1.0 } else { 0.0 };
+            let (l, r) = board.process(dry, dry);
+            diff.push(l - r);
+        }
+        assert!(rms(&diff) > 1e-4, "left and right soundboard reflections must differ at {rate} Hz: {}", rms(&diff));
+    }
 
     // At 8 kHz, key 108 starts above Nyquist (4186 Hz); bending down an octave brings the fundamental in range.
     let mut p = Project::default();

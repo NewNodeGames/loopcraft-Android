@@ -77,7 +77,7 @@ struct Partial {
 }
 
 /// Compact feedforward soundboard body resonator & stereo early-reflection diffuser.
-struct Soundboard {
+pub(crate) struct Soundboard {
     buf: [f32; BODY_LEN],
     pos: usize,
     taps_l: [usize; 3],
@@ -106,7 +106,7 @@ impl Default for Soundboard {
 }
 
 impl Soundboard {
-    fn new(sample_rate: f32) -> Self {
+    pub(crate) fn new(sample_rate: f32) -> Self {
         let tap = |ms: f32| ((ms * 0.001 * sample_rate).round() as usize).clamp(1, BODY_LEN - 1);
         Soundboard {
             buf: [0.0; BODY_LEN],
@@ -121,7 +121,7 @@ impl Soundboard {
         }
     }
 
-    fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+    pub(crate) fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let mono = 0.5 * (l + r);
         self.buf[self.pos] = mono;
         let read = |t: usize| self.buf[(self.pos + BODY_LEN - t) % BODY_LEN];

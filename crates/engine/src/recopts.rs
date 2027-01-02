@@ -16,7 +16,7 @@ use loopcraft_project::{ClipSource, MAX_TICK, Note, Project, ROOT_KEY, STEP, Tic
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, free_track, index, no_history, notes_mut, num, pattern_mut, tick};
+use crate::commands::{Command, cmd, flag, free_track, index, maybe_num, no_history, notes_mut, num, pattern_mut, tick};
 use crate::pianoroll::{InputKeys, InputSource};
 use crate::recording::core;
 use crate::steps::is_step;
@@ -799,10 +799,10 @@ fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
 /// note at its start, the rest as far behind it as they were played, in ticks at the project tempo.
 /// `truncated` in the result: notes played in that time were let go of because the log was full.
 fn dump(s: &mut Session, p: &Value) -> Result<Value> {
-    // Omitted is the default; a value that is there must be a good one.
-    let given = |key: &str, ok: &dyn Fn(f64) -> bool, want: &str| match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_f64().filter(|v| ok(*v)).map(Some).ok_or_else(|| Error::BadParam(format!("{key} must be {want}, not {v}"))),
+    // Omitted is the default; a value that is there (null too) must be a good one.
+    let given = |key: &str, ok: &dyn Fn(f64) -> bool, want: &str| match maybe_num(p, key)? {
+        Some(v) if !ok(v) => Err(Error::BadParam(format!("'{key}' must be {want}, not {v}"))),
+        v => Ok(v),
     };
     let minutes = given("minutes", &|m| WINDOWS.iter().any(|w| f64::from(*w) == m), "2, 5, 10, 20 or 30")?;
     let now = given("seconds", &f64::is_finite, "a number")?;
@@ -813,10 +813,16 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => (f64::NEG_INFINITY, f64::INFINITY),
     };
+    let truncated = s.live.lost.is_some_and(|lost| lost >= since);
     let mut remaining = s.live.log.iter().filter(|n| (since..=until).contains(&n.at) && s.project.channels.iter().any(|c| c.id == n.channel)).peekable();
     let Some(first) = remaining.peek().map(|n| n.at) else {
         return Err(Error::BadParam(
-            if minutes.is_some() { "nothing was played in that time" } else { "the score log is empty: play some notes first" }.into(),
+            match (minutes, truncated) {
+                (Some(_), true) => "the score log was full: the notes played in that time are lost",
+                (Some(_), false) => "nothing was played in that time",
+                (None, _) => "the score log is empty: play some notes first",
+            }
+            .into(),
         ));
     };
     let grid = tick(p, "grid").filter(|grid| *grid > 1);
@@ -835,7 +841,7 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
     for (channel, note) in &played {
         pattern.notes.entry(*channel).or_default().push(note.clone());
     }
-    Ok(json!({"notes": played.len(), "truncated": s.live.lost.is_some_and(|lost| lost >= since)}))
+    Ok(json!({"notes": played.len(), "truncated": truncated}))
 }
 
 impl Session {
@@ -1746,9 +1752,17 @@ mod tests {
         assert!(s.execute("tools.dumpScoreLog", &json!({"minutes": 2, "seconds": now + 600.0})).is_err());
         assert!(s.execute("tools.dumpScoreLog", &json!({"minutes": 3, "seconds": now})).is_err());
         // A window or clock of the wrong type is an error, not the whole log.
-        for bad in [json!({"minutes": "2", "seconds": now}), json!({"minutes": true}), json!({"minutes": 2, "seconds": "1000"})] {
-            assert!(s.execute("tools.dumpScoreLog", &bad).is_err(), "{bad}");
+        let steps = s.history().0.len();
+        for bad in [
+            json!({"minutes": "2", "seconds": now}),
+            json!({"minutes": true}),
+            json!({"minutes": 2, "seconds": "1000"}),
+            json!({"minutes": null, "seconds": now}),
+            json!({"minutes": 10, "seconds": null}),
+        ] {
+            assert!(matches!(s.execute("tools.dumpScoreLog", &bad), Err(Error::BadParam(_))), "{bad}");
         }
+        assert_eq!(s.history().0.len(), steps, "a refused call leaves no undo step");
         assert!(dumped(&s).is_empty() && s.history().0.last() != Some(&"Dump score log to selected pattern"));
         // What was played after the clock reading is not in the window.
         assert_eq!(run(&mut s, "tools.dumpScoreLog", json!({"minutes": 10, "seconds": now - 61.0}))["notes"], 1);
@@ -1786,6 +1800,17 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         s.live.lost = Some(now - 180.0);
         assert_eq!(run(&mut s, "tools.dumpScoreLog", json!({"minutes": 2, "seconds": now}))["truncated"], false, "it lost nothing that recent");
+        run(&mut s, "edit.undo", json!({}));
+
+        // A window whose notes were all let go of says so, not that nothing was played.
+        s.live.log.retain(|n| n.at > 600.0);
+        s.live.lost = s.live.log.front().map(|n| n.at - 1.0 / 3.0);
+        let steps = s.history().0.len();
+        match s.execute("tools.dumpScoreLog", &json!({"minutes": 2, "seconds": 300.0})) {
+            Err(Error::BadParam(why)) => assert!(why.contains("full"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.history().0.len(), steps);
     }
 
     #[test]

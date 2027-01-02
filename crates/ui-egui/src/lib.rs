@@ -5778,6 +5778,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Don't Save lets the edits go only with the project: a chooser cancelled or a file that
+    /// does not open leaves both.
+    #[test]
+    fn edits_let_go_stay_until_another_project_opens() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("edits-until-opened");
+        let mut rig = with_plugin_editor(&dir);
+        let song = rig.app().session.path.clone();
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let bad = dir.join("bad.loopproj");
+        std::fs::write(&bad, "not a project").unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        edit_unwritable_sample(&mut rig);
+        let answers = [Picked::Cancelled, Picked::Paths(vec![bad]), Picked::Paths(vec![other])];
+        let last = answers.len() - 1;
+        for (n, picked) in answers.into_iter().enumerate() {
+            rig.h.state_mut().invoke("file.open");
+            rig.frames(3);
+            rig.click("confirm.dontSave");
+            rig.frames(3);
+            files.answer_next(picked).unwrap();
+            rig.frames(3);
+            let app = rig.app();
+            let opened = app.session.path != song;
+            assert_eq!((opened, app.session.editor_pending()), (n == last, n != last), "answer {n}: {}", app.status);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn edits_under_a_render_or_that_cannot_be_written_are_kept_in_the_editor() {
         use crate::tests_journeys::{start, write_tone};

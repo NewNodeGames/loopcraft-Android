@@ -40,8 +40,9 @@ const LEVEL: f32 = 0.4;
 const PIANO_LEVEL: f32 = 0.46;
 const PEAK: f32 = 0.9;
 
-/// Length of the Piano's short feedforward soundboard early-reflection buffer (zero feedback).
-const BODY_LEN: usize = 512;
+/// Length of the Piano's short feedforward soundboard early-reflection buffer (zero feedback),
+/// sized for the 11.1 ms right tap at the engine's 384 kHz sample-rate ceiling (`4262.4` samples).
+const BODY_LEN: usize = 4264;
 /// Parallel spruce body resonator center frequencies (Hz) and damping values.
 const BODY_MODES: [(f32, f32); 3] = [(130.0, 0.55), (265.0, 0.60), (590.0, 0.70)];
 /// Low-pass cutoff (Hz) softening the soundboard early reflections.
@@ -451,7 +452,7 @@ impl Strike {
         let strike_pos = 0.145 - 0.035 * ((semis - 30.0) / 60.0).clamp(0.0, 1.0);
         let bass = ((60.0 - semis) / 36.0).clamp(0.0, 1.0);
         let tilt = TILT * (1.0 - brightness.clamp(0.0, 1.0));
-        let (mut sum, mut squares) = (0.0_f32, 0.0_f32);
+        let (mut sum, mut squares, mut all_sum, mut all_squares) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
         for (i, partial) in partials.partials.iter_mut().take(partials.count).enumerate() {
             let n = (i + 1) as f32;
             partial.phase2 = (0.0, 1.0);
@@ -470,15 +471,22 @@ impl Strike {
             }
             let air = 1.0 / (1.0 + (f / PIANO_AIR_HZ).powi(2));
             let inc = f / sample_rate;
-            let raw = if inc * partials.unison_sharp < 0.5 { comb * bass_mul * body * air * (-tilt * partial.log).exp() } else { 0.0 };
+            // Retain spectral weights even above Nyquist so a later downward pitch bend can sound them.
+            let raw = comb * bass_mul * body * air * (-tilt * partial.log).exp();
             partial.base = raw;
-            sum += raw.abs();
-            squares += raw * raw;
+            if inc * partials.unison_sharp < 0.5 {
+                sum += raw.abs();
+                squares += raw * raw;
+            }
+            all_sum += raw.abs();
+            all_squares += raw * raw;
         }
-        let gain = if sum > 0.0 && squares > 0.0 { (PIANO_LEVEL / squares.sqrt()).min(PEAK / sum) } else { 0.0 };
+        let (norm_sum, norm_squares) = if sum > 0.0 && squares > 0.0 { (sum, squares) } else { (all_sum, all_squares) };
+        let gain = if norm_sum > 0.0 && norm_squares > 0.0 { (PIANO_LEVEL / norm_squares.sqrt()).min(PEAK / norm_sum) } else { 0.0 };
         for partial in partials.partials.iter_mut().take(partials.count) {
             partial.base *= gain;
-            partial.level = partial.base;
+            let inc = hz * partial.ratio / sample_rate;
+            partial.level = if inc * partials.unison_sharp < 0.5 { partial.base } else { 0.0 };
         }
 
         let secs = (p.get(piano::DECAY) * (-12.0 * octaves / DECAY_HALVES).exp2()).clamp(0.05, 60.0);

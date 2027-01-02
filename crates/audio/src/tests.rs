@@ -1472,6 +1472,38 @@ fn piano_bass_has_rich_overtones_and_soundboard_reflections_stay_linear() {
 }
 
 #[test]
+fn piano_keeps_stereo_reflections_at_high_sample_rates_and_sounds_after_downward_bend() {
+    // At 192 kHz, all six reflection taps exceed 511 samples and must stay distinct (not collapse to mono).
+    let rate = 192_000.0;
+    let frames = 4000;
+    let mut p = Project::default();
+    p.channels[0].plugin = Plugin::new(PluginKind::Piano);
+    p.channels[0].plugin.set(piano::HAMMER, 0.0);
+    p.channels[0].settings.bend_range = 12.0;
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
+    r.note_on(0, 33, 1.0); // single wound bass string below D2 so stereo difference comes from soundboard reflections
+    let mut out = vec![0.0; 2 * frames];
+    r.render(&mut out);
+    let diff = out.as_chunks::<2>().0.iter().map(|s| s[0] - s[1]).collect::<Vec<_>>();
+    assert!(rms(&diff) > 1e-4, "left and right soundboard reflections must differ at 192 kHz: {}", rms(&diff));
+
+    // At 8 kHz, key 108 starts above Nyquist (4186 Hz); bending down an octave brings the fundamental in range.
+    let mut p = Project::default();
+    p.channels[0].plugin = Plugin::new(PluginKind::Piano);
+    p.channels[0].plugin.set(piano::HAMMER, 0.0);
+    p.channels[0].settings.bend_range = 12.0;
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.note_on(0, 108, 1.0);
+    let mut silent = vec![0.0; 2 * 512];
+    r.render(&mut silent);
+    assert!(rms(&silent) < 1e-5, "above Nyquist before bend");
+    r.bend(0, -1.0);
+    let mut bent = vec![0.0; 2 * 2048];
+    r.render(&mut bent);
+    assert!(rms(&bent) > 1e-3, "downward bend should recover the note: {}", rms(&bent));
+}
+
+#[test]
 fn soundfont_plays_the_region_of_the_key_at_its_pitch_and_loops_while_held() {
     let font = |set: &[(usize, f32)], note: (u8, f32, f32), gate: f64| kit_voice(PluginKind::SoundFont, set, note, gate, 44100);
     let cycles = |x: &[(f32, f32)]| x.windows(2).filter(|w| w[0].0 < 0.0 && w[1].0 >= 0.0).count();

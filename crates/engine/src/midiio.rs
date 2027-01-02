@@ -1680,11 +1680,16 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     if track >= project.tracks.len() {
         r.warn(format!("there is no playlist track {track}: the patterns were made, but no clips"));
     }
-    // Where the patterns' clips end, from where the file lands.
+    // Where the patterns' clips end, from where the file lands. (The last clip runs to the end of
+    // the file's notes, past cuts after it that no note starts in.)
     let mut arranged = 0;
+    let closing = slices.iter().rposition(|notes| !notes.is_empty());
     for (i, notes) in slices.into_iter().enumerate().filter(|(_, notes)| !notes.is_empty()) {
         let Some((from, named)) = bounds.get(i).copied() else { continue };
-        let to = bounds.get(i + 1).map_or_else(|| from.saturating_add(whole_from(later(from), end.saturating_sub(from))), |(to, _)| *to);
+        let to = bounds
+            .get(i + 1)
+            .filter(|_| Some(i) != closing)
+            .map_or_else(|| from.saturating_add(whole_from(later(from), end.saturating_sub(from))), |(to, _)| *to);
         arranged = arranged.max(to);
         // A stretch that holds the notes of an earlier one plays that one's pattern again.
         let same = made.patterns.iter().copied().find(|p| project.patterns.get(*p).is_some_and(|pattern| pattern.notes == notes));

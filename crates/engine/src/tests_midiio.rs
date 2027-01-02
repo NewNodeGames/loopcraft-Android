@@ -1336,6 +1336,19 @@ fn an_import_counts_bars_in_the_signature_in_force_where_it_lands_and_ends() {
     let starts: Vec<_> = s.project.clips.iter().map(|c| c.start).collect();
     assert_eq!(starts, [0, 288, 576, 864, 1152, 1536, 1824, 2112]);
     sound(&s);
+
+    // A note held past the last cut: the last clip runs to the bar line after it ends.
+    let file = Smf {
+        time_signatures: vec![TimeSignature { tick: 0, beats: 4, unit: 4 }, TimeSignature { tick: 384, beats: 3, unit: 4 }],
+        tracks: vec![Track { name: "Held".into(), notes: vec![note(384, 320, 60, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "held.mid", &file);
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "patterns": "perBars(2)"}));
+    let clips: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.len)).collect();
+    assert_eq!(clips, [(0, 960)]);
+    sound(&s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

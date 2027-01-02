@@ -427,11 +427,11 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
             Some(135.0),
         ),
         (
-            "its copy removed by another window",
+            "its copy not removed by another window",
             &|rig| {
                 assert!(rig.h.state_mut().session.autosave().unwrap());
                 bare().execute("file.discardRecovery", &json!({})).unwrap();
-                assert!(autosave::recovery().is_none());
+                assert_eq!(autosave::recovery().map(|project| project.tempo), Some(134.0));
             },
             Some(134.0),
         ),

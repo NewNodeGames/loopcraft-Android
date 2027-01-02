@@ -709,6 +709,7 @@ fn work_to_recover_is_not_answered_for_by_clicks_or_keys() {
         let mut crashed = Session::default();
         crashed.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
         assert!(crashed.autosave().unwrap());
+        drop(crashed);
         // The user data folder is within the grant: a copy is still not the agent's to answer for.
         let (rig, mut agent) = agent(Session::default(), &dir);
         if answer == "Enter" {

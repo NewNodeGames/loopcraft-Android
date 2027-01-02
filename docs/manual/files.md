@@ -61,6 +61,8 @@ goes into the user data folder instead, so save early.
   question with Escape keeps the copy, and the next start asks again; **Recover** puts a new copy in its
   place, and **Discard** deletes it.
   Each open window keeps a copy of its own, also when two of them recover the same work.
+  The copy of a window that is still open is never offered, nor discarded from another window,
+  on a file system that can lock files (on one that cannot, as some network shares, it can be).
   Opened with **File ▸ Open…**, a copy is an untitled project: save it under a name of its own.
   The copy itself stays until the question about it is answered.
   When several are left, each start offers the newest. A copy that a newer LoopCraft wrote may not be
